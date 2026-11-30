@@ -30,6 +30,7 @@ import {
   updatePreferences,
   type LearningLanguage
 } from "@/lib/preferences";
+import { findActiveCueIndex } from "@/lib/subtitleTiming";
 import { LookupSheet } from "@/components/LookupSheet";
 import { TranscriptRow } from "@/components/TranscriptRow";
 import { useBackgroundMedia } from "@/context/BackgroundMediaContext";
@@ -397,14 +398,11 @@ export default function WatchPlayerScreen() {
       ? Math.round((thisJob.translated / thisJob.total) * 100)
       : 0;
 
-  /** 当前播到第几句 */
-  const activeIndex = useMemo(() => {
-    if (cues.length === 0) return -1;
-    for (let i = cues.length - 1; i >= 0; i -= 1) {
-      if (currentTime + 0.15 >= cues[i].start) return i;
-    }
-    return 0;
-  }, [cues, currentTime]);
+  /** 当前播到第几句（严格按 [start, end) 区间匹配，静音间隙不提前跳到下一句） */
+  const activeIndex = useMemo(
+    () => findActiveCueIndex(cues, currentTime),
+    [cues, currentTime]
+  );
 
   // 双语字幕:预翻译当前句 ±2,串行执行避免触发翻译限流
   useEffect(() => {

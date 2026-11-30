@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-16 09:22
+// Timestamp: 2026-11-30 22:26
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Slider from "@react-native-community/slider";
 import { useLocalSearchParams, useRouter } from "expo-router";
@@ -29,6 +29,7 @@ import {
   normalizeSupportedLang,
   type LearningLanguage
 } from "@/lib/preferences";
+import { findActiveCueIndex } from "@/lib/subtitleTiming";
 import { tokenizeTextChunk } from "@/lib/tokenizeText";
 import { colors, radius, spacing } from "@/theme";
 
@@ -125,6 +126,7 @@ export default function PodcastPlayerScreen() {
   const [activeTab, setActiveTab] = useState<BottomTab>("subtitles");
 
   const [cues, setCues] = useState<PodcastCue[]>([]);
+  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
   const [subLoading, setSubLoading] = useState(false);
   const [subError, setSubError] = useState<string | null>(null);
   const [subUnavailable, setSubUnavailable] = useState(false);
@@ -312,13 +314,11 @@ export default function PodcastPlayerScreen() {
     }
   }, [currentTime, duration, rawAudioUrl, scheduleRangeFrom, recomputeBufferedUntil]);
 
-  // 当前播放高亮字幕索引
-  const activeCueIndex = useMemo(() => {
-    for (let i = cues.length - 1; i >= 0; i--) {
-      if (currentTime >= cues[i].start - 0.35) return i;
-    }
-    return -1;
-  }, [cues, currentTime]);
+  // 当前播放高亮字幕索引（严格按 [start, end) 区间匹配，句间静音停顿绝不提前跳到下一行）
+  const activeCueIndex = useMemo(
+    () => findActiveCueIndex(cues, currentTime + subtitleOffsetSec),
+    [cues, currentTime, subtitleOffsetSec]
+  );
 
   useEffect(() => {
     if (activeTab !== "subtitles" || activeCueIndex < 0) return;
@@ -457,6 +457,36 @@ export default function PodcastPlayerScreen() {
                 : "30s 片段循环"}
             </Text>
           </Pressable>
+        </View>
+
+        <View style={[styles.toolsRow, { marginTop: 8 }]}>
+          <Text style={{ fontSize: 11, color: "rgba(255,255,255,0.65)", fontWeight: "600" }}>
+            字幕微调
+          </Text>
+          <View style={styles.rateRow}>
+            <Pressable
+              onPress={() => setSubtitleOffsetSec((v) => Number((v - 0.5).toFixed(1)))}
+              style={styles.rateChip}
+            >
+              <Text style={styles.rateText}>-0.5s</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setSubtitleOffsetSec(0)}
+              style={[styles.rateChip, subtitleOffsetSec !== 0 && styles.rateChipActive]}
+            >
+              <Text style={[styles.rateText, subtitleOffsetSec !== 0 && styles.rateTextActive]}>
+                {subtitleOffsetSec === 0
+                  ? "对齐"
+                  : `${subtitleOffsetSec > 0 ? "+" : ""}${subtitleOffsetSec.toFixed(1)}s`}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setSubtitleOffsetSec((v) => Number((v + 0.5).toFixed(1)))}
+              style={styles.rateChip}
+            >
+              <Text style={styles.rateText}>+0.5s</Text>
+            </Pressable>
+          </View>
         </View>
 
         {audioError ? (

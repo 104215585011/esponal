@@ -33,6 +33,7 @@ import {
   normalizeSupportedLang,
   type LearningLanguage
 } from "@/lib/preferences";
+import { findActiveCueIndex } from "@/lib/subtitleTiming";
 import { tokenizeTextChunk } from "@/lib/tokenizeText";
 import { colors, radius, spacing } from "@/theme";
 
@@ -54,16 +55,6 @@ function parseSavedAudioSec(lastPosition?: string): number {
 
 function cleanWordToken(token: string) {
   return token.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
-}
-
-function findActiveCueIndex(cues: AudioCue[], timeSec: number): number {
-  for (let i = cues.length - 1; i >= 0; i -= 1) {
-    const cue = cues[i];
-    if (timeSec >= cue.start && timeSec <= cue.start + cue.dur + 0.15) {
-      return i;
-    }
-  }
-  return -1;
 }
 
 /**
@@ -99,6 +90,7 @@ export default function ImportedAudioPlayerScreen() {
   const [siblings, setSiblings] = useState<AudioSiblingTrack[]>([]);
 
   const [rate, setRate] = useState<number>(1.0);
+  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
   const [displayMode, setDisplayMode] = useState<DisplayMode>("bilingual");
   const [loopActive, setLoopActive] = useState(false);
   const [loopIndex, setLoopIndex] = useState<number | null>(null);
@@ -126,8 +118,8 @@ export default function ImportedAudioPlayerScreen() {
   const isPlaying = Boolean(status.playing);
 
   const activeCueIndex = useMemo(
-    () => findActiveCueIndex(cues, currentTime),
-    [cues, currentTime]
+    () => findActiveCueIndex(cues, currentTime + subtitleOffsetSec),
+    [cues, currentTime, subtitleOffsetSec]
   );
 
   const currentSiblingIdx = useMemo(
@@ -501,6 +493,29 @@ export default function ImportedAudioPlayerScreen() {
                 <Text style={[styles.chipText, rate !== 1 && styles.chipTextOn]}>
                   {rate}x
                 </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => setSubtitleOffsetSec((v) => Number((v - 0.5).toFixed(1)))}
+                style={styles.chip}
+              >
+                <Text style={styles.chipText}>-0.5s</Text>
+              </Pressable>
+              {subtitleOffsetSec !== 0 ? (
+                <Pressable
+                  onPress={() => setSubtitleOffsetSec(0)}
+                  style={[styles.chip, styles.chipOn]}
+                >
+                  <Text style={[styles.chipText, styles.chipTextOn]}>
+                    {subtitleOffsetSec > 0 ? `+${subtitleOffsetSec}s` : `${subtitleOffsetSec}s`}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={() => setSubtitleOffsetSec((v) => Number((v + 0.5).toFixed(1)))}
+                style={styles.chip}
+              >
+                <Text style={styles.chipText}>+0.5s</Text>
               </Pressable>
             </View>
           </View>
