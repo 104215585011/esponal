@@ -25,6 +25,8 @@ import { colors, radius, spacing } from "@/theme";
 
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 const MAX_JSON_FALLBACK_BYTES = Math.floor(2.8 * 1024 * 1024);
+const ALBUM_COLLAPSE_THRESHOLD = 6;
+const ALBUM_PAGE_SIZE = 18;
 
 export type ImportedDoc = {
   id: string;
@@ -106,6 +108,24 @@ export function ImportShelfPanel() {
   const [albumDraft, setAlbumDraft] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [expandedAlbums, setExpandedAlbums] = useState<Record<string, boolean>>({});
+  const [albumQueries, setAlbumQueries] = useState<Record<string, string>>({});
+  const [albumVisibleCounts, setAlbumVisibleCounts] = useState<Record<string, number>>({});
+
+  const isAlbumExpanded = useCallback(
+    (folderName: string, count: number) => {
+      if (folderName in expandedAlbums) return expandedAlbums[folderName];
+      return count <= ALBUM_COLLAPSE_THRESHOLD;
+    },
+    [expandedAlbums]
+  );
+
+  const toggleAlbumExpanded = useCallback((folderName: string, count: number) => {
+    setExpandedAlbums((prev) => {
+      const current = folderName in prev ? prev[folderName] : count <= ALBUM_COLLAPSE_THRESHOLD;
+      return { ...prev, [folderName]: !current };
+    });
+  }, []);
 
   const activeLangLabel = useMemo(
     () => getLangLabel(prefs.learningLang),
@@ -455,68 +475,198 @@ export function ImportShelfPanel() {
           </View>
         ) : (
           <View style={styles.sections}>
-            {/* 音频精听（按专辑分组） */}
+            {/* 音频精听（按专辑折叠分组） */}
             {audioAlbums.length > 0 ? (
               <View style={styles.sectionBlock}>
                 <Text style={styles.sectionTitle}>音频精听</Text>
-                {audioAlbums.map((album) => (
-                  <View key={album.folderName} style={styles.albumGroup}>
-                    <View style={styles.albumHead}>
-                      <Text style={styles.albumTitle}>{album.folderName}</Text>
-                      <Text style={styles.albumCount}>{album.items.length} 曲</Text>
-                    </View>
-                    <View style={styles.list}>
-                      {album.items.map((doc) => {
-                        const isDeleting = deletingId === doc.id;
-                        const durLabel = formatClock(doc.durationSec);
-                        const sizeLabel = formatFileSize(doc.sizeBytes);
-                        return (
-                          <Pressable
-                            key={doc.id}
-                            onPress={() => handleOpenDoc(doc)}
-                            style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}
-                          >
-                            <View style={styles.cardHead}>
-                              <View style={styles.badgesRow}>
-                                <View style={styles.kindBadge}>
-                                  <Text style={styles.kindText}>音频</Text>
-                                </View>
-                                <View style={styles.langBadge}>
-                                  <Text style={styles.langBadgeText}>{getLangLabel(doc.language)}</Text>
-                                </View>
-                                {durLabel ? <Text style={styles.sizeText}>{durLabel}</Text> : null}
-                                {sizeLabel ? <Text style={styles.sizeText}>{sizeLabel}</Text> : null}
-                              </View>
-                              <View style={styles.headRight}>
-                                <Text style={styles.statusText}>精听</Text>
-                                <Pressable
-                                  disabled={isDeleting}
-                                  hitSlop={10}
-                                  onPress={(e) => {
-                                    e.stopPropagation();
-                                    confirmDelete(doc);
-                                  }}
-                                  style={styles.deleteBtn}
-                                >
-                                  <Text style={styles.deleteText}>
-                                    {isDeleting ? "删除中…" : "移除"}
-                                  </Text>
-                                </Pressable>
+                {audioAlbums.map((album) => {
+                  const expanded = isAlbumExpanded(album.folderName, album.items.length);
+                  const query = (albumQueries[album.folderName] ?? "").trim().toLowerCase();
+                  const visibleCap = albumVisibleCounts[album.folderName] ?? ALBUM_PAGE_SIZE;
+                  const totalSec = album.items.reduce(
+                    (sum, item) => sum + (item.durationSec && item.durationSec > 0 ? item.durationSec : 0),
+                    0
+                  );
+                  const subtitledCount = album.items.filter((item) => item.unitCount > 0).length;
+                  const resumeDoc =
+                    album.items
+                      .filter((item) => /^audio:(\d+)/.test(item.lastPosition || "") && Number(item.lastPosition.slice(6)) > 0)
+                      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))[0] ??
+                    album.items[0];
+                  const hasResume = Boolean(
+                    resumeDoc && /^audio:(\d+)/.test(resumeDoc.lastPosition || "") && Number(resumeDoc.lastPosition.slice(6)) > 0
+                  );
+                  const filtered = query
+                    ? album.items.filter((item) => item.title.toLowerCase().includes(query))
+                    : album.items;
+                  const displayed = query ? filtered : filtered.slice(0, visibleCap);
+                  const remaining = Math.max(0, filtered.length - displayed.length);
+                  const totalMinLabel =
+                    totalSec > 0
+                      ? totalSec >= 3600
+                        ? `约 ${Math.floor(totalSec / 3600)} 小时 ${Math.round((totalSec % 3600) / 60)} 分钟`
+                        : `约 ${Math.max(1, Math.round(totalSec / 60))} 分钟`
+                      : "";
+
+                  return (
+                    <View key={album.folderName} style={styles.albumCard}>
+                      <Pressable
+                        onPress={() => toggleAlbumExpanded(album.folderName, album.items.length)}
+                        style={({ pressed }) => [styles.albumHeaderRow, pressed && styles.cardPressed]}
+                      >
+                        <View style={styles.albumHeaderLeft}>
+                          <View style={styles.albumChevronBox}>
+                            <Text style={styles.albumChevronText}>{expanded ? "▾" : "▸"}</Text>
+                          </View>
+                          <View style={styles.albumHeaderInfo}>
+                            <View style={styles.albumTitleRow}>
+                              <Text numberOfLines={1} style={styles.albumTitle}>
+                                {album.folderName}
+                              </Text>
+                              <View style={styles.albumCountPill}>
+                                <Text style={styles.albumCount}>{album.items.length} 曲</Text>
                               </View>
                             </View>
-                            <Text numberOfLines={2} style={styles.docTitle}>
-                              {doc.title}
+                            <Text style={styles.albumSubMeta}>
+                              {[
+                                totalMinLabel,
+                                `字幕 ${subtitledCount}/${album.items.length}`,
+                                expanded ? "点此收起" : "点此展开"
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
                             </Text>
-                            <View style={styles.cardFoot}>
-                              <Text style={styles.docMeta}>{formatProgressLabel(doc)}</Text>
-                              <AppIcon color={colors.textTertiary} name="chevron" size={14} />
-                            </View>
+                          </View>
+                        </View>
+                        {resumeDoc ? (
+                          <Pressable
+                            hitSlop={6}
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              handleOpenDoc(resumeDoc);
+                            }}
+                            style={styles.albumQuickPlayBtn}
+                          >
+                            <Text style={styles.albumQuickPlayText}>
+                              {hasResume ? "继续听" : "第 1 曲"}
+                            </Text>
                           </Pressable>
-                        );
-                      })}
+                        ) : null}
+                      </Pressable>
+
+                      {expanded ? (
+                        <View style={styles.albumBody}>
+                          {album.items.length > ALBUM_COLLAPSE_THRESHOLD ? (
+                            <View style={styles.albumSearchRow}>
+                              <TextInput
+                                autoCapitalize="none"
+                                autoCorrect={false}
+                                onChangeText={(text) =>
+                                  setAlbumQueries((prev) => ({ ...prev, [album.folderName]: text }))
+                                }
+                                placeholder="搜索曲目，如 Unidad 2、Actividad 5…"
+                                placeholderTextColor={colors.textTertiary}
+                                style={styles.albumSearchInput}
+                                value={albumQueries[album.folderName] ?? ""}
+                              />
+                              {query ? (
+                                <Pressable
+                                  onPress={() =>
+                                    setAlbumQueries((prev) => ({ ...prev, [album.folderName]: "" }))
+                                  }
+                                  style={styles.albumSearchClear}
+                                >
+                                  <Text style={styles.albumSearchClearText}>清空</Text>
+                                </Pressable>
+                              ) : null}
+                            </View>
+                          ) : null}
+
+                          {displayed.length === 0 ? (
+                            <Text style={styles.albumEmptyFilter}>没有匹配的曲目</Text>
+                          ) : (
+                            <View style={styles.list}>
+                              {displayed.map((doc) => {
+                                const isDeleting = deletingId === doc.id;
+                                const durLabel = formatClock(doc.durationSec);
+                                const sizeLabel = formatFileSize(doc.sizeBytes);
+                                return (
+                                  <Pressable
+                                    key={doc.id}
+                                    onPress={() => handleOpenDoc(doc)}
+                                    style={({ pressed }) => [styles.trackCard, pressed && styles.cardPressed]}
+                                  >
+                                    <View style={styles.cardHead}>
+                                      <View style={styles.badgesRow}>
+                                        {durLabel ? <Text style={styles.sizeText}>{durLabel}</Text> : null}
+                                        {sizeLabel ? <Text style={styles.sizeText}>{sizeLabel}</Text> : null}
+                                        <View style={styles.langBadge}>
+                                          <Text style={styles.langBadgeText}>{getLangLabel(doc.language)}</Text>
+                                        </View>
+                                      </View>
+                                      <View style={styles.headRight}>
+                                        <Text style={styles.statusText}>精听</Text>
+                                        <Pressable
+                                          disabled={isDeleting}
+                                          hitSlop={10}
+                                          onPress={(e) => {
+                                            e.stopPropagation();
+                                            confirmDelete(doc);
+                                          }}
+                                          style={styles.deleteBtn}
+                                        >
+                                          <Text style={styles.deleteText}>
+                                            {isDeleting ? "删除中…" : "移除"}
+                                          </Text>
+                                        </Pressable>
+                                      </View>
+                                    </View>
+                                    <Text numberOfLines={2} style={styles.trackTitle}>
+                                      {doc.title}
+                                    </Text>
+                                    <View style={styles.cardFoot}>
+                                      <Text style={styles.docMeta}>{formatProgressLabel(doc)}</Text>
+                                      <AppIcon color={colors.textTertiary} name="chevron" size={14} />
+                                    </View>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+                          )}
+
+                          {remaining > 0 ? (
+                            <View style={styles.albumMoreRow}>
+                              <Pressable
+                                onPress={() =>
+                                  setAlbumVisibleCounts((prev) => ({
+                                    ...prev,
+                                    [album.folderName]: (prev[album.folderName] ?? ALBUM_PAGE_SIZE) + ALBUM_PAGE_SIZE
+                                  }))
+                                }
+                                style={styles.albumMoreBtn}
+                              >
+                                <Text style={styles.albumMoreText}>
+                                  再显示 {Math.min(ALBUM_PAGE_SIZE, remaining)} 曲（剩 {remaining}）
+                                </Text>
+                              </Pressable>
+                              <Pressable
+                                onPress={() =>
+                                  setAlbumVisibleCounts((prev) => ({
+                                    ...prev,
+                                    [album.folderName]: filtered.length
+                                  }))
+                                }
+                                style={styles.albumMoreAllBtn}
+                              >
+                                <Text style={styles.albumMoreAllText}>展开全部</Text>
+                              </Pressable>
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
                     </View>
-                  </View>
-                ))}
+                  );
+                })}
               </View>
             ) : null}
 
@@ -696,15 +846,118 @@ const styles = StyleSheet.create({
   sections: { gap: spacing.lg },
   sectionBlock: { gap: spacing.sm },
   sectionTitle: { fontSize: 14, fontWeight: "700", color: colors.textSecondary, paddingLeft: 2 },
-  albumGroup: { gap: 8 },
-  albumHead: {
+  albumCard: {
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.bg,
+    overflow: "hidden"
+  },
+  albumHeaderRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 4
+    paddingHorizontal: spacing.md,
+    paddingVertical: 12,
+    gap: 10
   },
-  albumTitle: { fontSize: 13.5, fontWeight: "700", color: colors.brand700 },
-  albumCount: { fontSize: 11.5, color: colors.textTertiary },
+  albumHeaderLeft: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10
+  },
+  albumChevronBox: {
+    width: 28,
+    height: 28,
+    borderRadius: 10,
+    backgroundColor: colors.brand50,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  albumChevronText: { fontSize: 13, fontWeight: "700", color: colors.brand700 },
+  albumHeaderInfo: { flex: 1, gap: 2 },
+  albumTitleRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  albumTitle: { fontSize: 14.5, fontWeight: "700", color: colors.text, flexShrink: 1 },
+  albumCountPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  albumCount: { fontSize: 11, fontWeight: "600", color: colors.textSecondary },
+  albumSubMeta: { fontSize: 11.5, color: colors.textTertiary },
+  albumQuickPlayBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    backgroundColor: colors.brand600
+  },
+  albumQuickPlayText: { fontSize: 11.5, fontWeight: "700", color: "#fff" },
+  albumBody: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    backgroundColor: colors.bgSubtle,
+    padding: spacing.sm,
+    gap: spacing.sm
+  },
+  albumSearchRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  albumSearchInput: {
+    flex: 1,
+    height: 36,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.bg,
+    paddingHorizontal: 12,
+    fontSize: 12.5,
+    color: colors.text
+  },
+  albumSearchClear: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  albumSearchClearText: { fontSize: 11.5, fontWeight: "600", color: colors.textSecondary },
+  albumEmptyFilter: {
+    textAlign: "center",
+    paddingVertical: 14,
+    fontSize: 12.5,
+    color: colors.textTertiary
+  },
+  trackCard: {
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.bg,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 11,
+    gap: 6
+  },
+  trackTitle: { fontSize: 14, fontWeight: "700", color: colors.text, lineHeight: 20 },
+  albumMoreRow: {
+    flexDirection: "row",
+    justifyContent: "center",
+    gap: 8,
+    paddingTop: 4
+  },
+  albumMoreBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.bg
+  },
+  albumMoreText: { fontSize: 12, fontWeight: "600", color: colors.text },
+  albumMoreAllBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  albumMoreAllText: { fontSize: 12, fontWeight: "600", color: colors.textSecondary },
   list: { gap: spacing.sm },
   card: {
     borderRadius: radius.lg,

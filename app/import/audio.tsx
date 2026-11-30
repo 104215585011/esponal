@@ -282,39 +282,49 @@ export default function ImportedAudioPlayerScreen() {
     });
   }, [activeCueIndex, cues.length]);
 
-  const startAiTranscription = useCallback(async () => {
-    if (generating || !id) return;
-    setGenerating(true);
-    setGenError("");
-    abortGenRef.current = false;
+  const startAiTranscription = useCallback(
+    async (force = false) => {
+      if (generating || !id) return;
+      setGenerating(true);
+      setGenError("");
+      abortGenRef.current = false;
 
-    const totalSec = duration > 0 ? Math.round(duration) : 0;
-    let startSec = 0;
+      const totalSec = duration > 0 ? Math.round(duration) : 0;
+      let startSec = 0;
 
-    try {
-      while (!abortGenRef.current) {
-        setGenProgress(
-          totalSec > 0
-            ? `AI 转写中 ${formatClock(startSec)} / ${formatClock(totalSec)}…`
-            : `正在转写第 ${Math.floor(startSec / 30) + 1} 段…`
+      try {
+        while (!abortGenRef.current) {
+          setGenProgress(
+            startSec === 0
+              ? "高精度语音识别与双语对齐中（约 5–10 秒）…"
+              : totalSec > 0
+                ? `AI 转写中 ${formatClock(startSec)} / ${formatClock(totalSec)}…`
+                : `正在转写第 ${Math.floor(startSec / 30) + 1} 段…`
+          );
+          const res = await generateAudioSubtitlesWindow(id, startSec, totalSec || undefined, force);
+          if (Array.isArray(res.cues)) {
+            setCues(res.cues);
+          }
+          if (res.done || typeof res.nextStartSec !== "number") {
+            break;
+          }
+          startSec = res.nextStartSec;
+          if (startSec > 3600) break;
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "";
+        setGenError(
+          msg.includes("INSUFFICIENT_CREDITS") || msg.includes("配额不足")
+            ? "配额不足，已识别部分已保存，请前往积分账户充值或等待刷新。"
+            : msg || "转写中断，已识别部分已保存，可点击继续。"
         );
-        const res = await generateAudioSubtitlesWindow(id, startSec, totalSec || undefined, false);
-        if (Array.isArray(res.cues)) {
-          setCues(res.cues);
-        }
-        if (res.done || typeof res.nextStartSec !== "number") {
-          break;
-        }
-        startSec = res.nextStartSec;
-        if (startSec > 3600) break;
+      } finally {
+        setGenerating(false);
+        setGenProgress("");
       }
-    } catch (e) {
-      setGenError(e instanceof Error ? e.message : "转写中断，已识别部分已保存，可点击继续。");
-    } finally {
-      setGenerating(false);
-      setGenProgress("");
-    }
-  }, [duration, generating, id]);
+    },
+    [duration, generating, id]
+  );
 
   const pickLocalSubtitleFile = useCallback(async () => {
     try {
@@ -537,12 +547,12 @@ export default function ImportedAudioPlayerScreen() {
             <View style={styles.emptyBox}>
               <Text style={styles.emptyTitle}>还没有字幕文稿</Text>
               <Text style={styles.emptyHint}>
-                用 AI 自动生成双语字幕（只识别一次、云端永久保存），或直接导入 .srt / .vtt / 原文文本。
+                用 AI 自动生成双语字幕（按时长 0.5 配额/分钟，生成后云端永久保存不重复扣费），或免费导入 .srt / .vtt / 原文文本。
               </Text>
               <View style={styles.emptyActions}>
                 <Pressable
                   disabled={generating}
-                  onPress={() => void startAiTranscription()}
+                  onPress={() => void startAiTranscription(false)}
                   style={[styles.primaryAction, generating && styles.ctrlDisabled]}
                 >
                   <Text style={styles.primaryActionText}>AI 生成双语字幕</Text>
@@ -561,9 +571,14 @@ export default function ImportedAudioPlayerScreen() {
               ListHeaderComponent={
                 <View style={styles.listHead}>
                   <Text style={styles.listHeadText}>共 {cues.length} 句 · 点时间跳转，点词查释义</Text>
-                  <Pressable disabled={generating} onPress={() => void startAiTranscription()}>
-                    <Text style={styles.continueGenText}>补全剩余片段</Text>
-                  </Pressable>
+                  <View style={styles.cueActions}>
+                    <Pressable disabled={generating} onPress={() => void startAiTranscription(true)}>
+                      <Text style={styles.retranscribeText}>重新识别</Text>
+                    </Pressable>
+                    <Pressable disabled={generating} onPress={() => void startAiTranscription(false)}>
+                      <Text style={styles.continueGenText}>补全剩余</Text>
+                    </Pressable>
+                  </View>
                 </View>
               }
               onScrollToIndexFailed={(info) => {
@@ -885,6 +900,7 @@ const styles = StyleSheet.create({
     marginBottom: 4
   },
   listHeadText: { fontSize: 11.5, color: colors.textTertiary },
+  retranscribeText: { fontSize: 11.5, fontWeight: "600", color: colors.textSecondary },
   continueGenText: { fontSize: 11.5, fontWeight: "700", color: colors.brand600 },
   cueCard: {
     borderRadius: radius.md,

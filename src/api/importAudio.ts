@@ -96,48 +96,69 @@ export async function uploadAudioFileToCos(input: {
     throw new Error("无法读取音频文件大小");
   }
 
-  const presign = await apiFetch<{
-    uploadUrl: string;
-    ossKey: string;
-    contentType: string;
-  }>("/api/import/presign", {
-    method: "POST",
-    body: JSON.stringify({
-      filename: input.name,
-      kind: "audio",
-      sizeBytes,
-      contentType
-    })
-  });
+  const tryProxyFallback = async () => {
+    const form = new FormData();
+    form.append("file", {
+      uri: input.uri,
+      name: input.name,
+      type: contentType
+    } as unknown as Blob);
+    form.append("title", title);
+    form.append("language", input.language);
+    if (folder) form.append("folder", folder);
+    const fallback = await apiFetch<{ document: ImportedAudioDoc }>("/api/import/upload", {
+      method: "POST",
+      body: form
+    });
+    return fallback.document;
+  };
+
+  let presign: { uploadUrl: string; ossKey: string; contentType: string };
+  try {
+    presign = await apiFetch<{
+      uploadUrl: string;
+      ossKey: string;
+      contentType: string;
+    }>("/api/import/presign", {
+      method: "POST",
+      body: JSON.stringify({
+        filename: input.name,
+        kind: "audio",
+        sizeBytes,
+        contentType
+      })
+    });
+  } catch (err) {
+    if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+      return tryProxyFallback();
+    }
+    throw err;
+  }
 
   // Read local file URI as Blob and PUT directly to signed COS URL
-  const localBlob = await (await fetch(input.uri)).blob();
-  const putRes = await fetch(presign.uploadUrl, {
-    method: "PUT",
-    headers: {
-      "Content-Type": presign.contentType || contentType
-    },
-    body: localBlob
-  });
+  let putOk = false;
+  let putStatus = 0;
+  try {
+    const localBlob = await (await fetch(input.uri)).blob();
+    const putRes = await fetch(presign.uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Type": presign.contentType || contentType
+      },
+      body: localBlob
+    });
+    putOk = putRes.ok;
+    putStatus = putRes.status;
+  } catch {
+    putOk = false;
+    putStatus = 0;
+  }
 
-  if (!putRes.ok) {
-    if (putRes.status === 451 && sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
-      const form = new FormData();
-      form.append("file", {
-        uri: input.uri,
-        name: input.name,
-        type: contentType
-      } as unknown as Blob);
-      form.append("title", title);
-      form.append("language", input.language);
-      if (folder) form.append("folder", folder);
-      const fallback = await apiFetch<{ document: ImportedAudioDoc }>("/api/import/upload", {
-        method: "POST",
-        body: form
-      });
-      return fallback.document;
+  if (!putOk) {
+    if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+      return tryProxyFallback();
     }
-    throw new Error(`上传音频失败 (${putRes.status})`);
+    throw new Error(`上传音频失败 (${putStatus || "network"})`);
   }
 
   const created = await apiFetch<{ document: ImportedAudioDoc }>("/api/import/document", {
