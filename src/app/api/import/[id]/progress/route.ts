@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-15 04:45
+// Timestamp: 2026-11-30 21:22
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getAuthedUserId } from "@/lib/api-auth";
@@ -18,7 +18,7 @@ export async function POST(
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  let body: { lastPosition?: unknown; unitCount?: unknown };
+  let body: { lastPosition?: unknown; unitCount?: unknown; durationSec?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -29,12 +29,16 @@ export async function POST(
   const unitCount = typeof body.unitCount === "number" && Number.isFinite(body.unitCount)
     ? Math.max(0, Math.floor(body.unitCount))
     : undefined;
+  const durationSec = typeof body.durationSec === "number" && Number.isFinite(body.durationSec) && body.durationSec > 0
+    ? Math.round(body.durationSec)
+    : undefined;
 
   const document = await updateImportedDocumentProgress({
     userId,
     documentId: context.params.id,
     lastPosition,
     unitCount,
+    durationSec,
   });
 
   if (!document) {

@@ -1,0 +1,8 @@
+-- Timestamp: 2026-11-30 21:20
+ALTER TYPE "ImportKind" ADD VALUE IF NOT EXISTS 'audio';
+
+ALTER TABLE "ImportedDocument"
+  ADD COLUMN IF NOT EXISTS "folder" TEXT,
+  ADD COLUMN IF NOT EXISTS "mimeType" TEXT,
+  ADD COLUMN IF NOT EXISTS "durationSec" INTEGER,
+  ADD COLUMN IF NOT EXISTS "transcript" JSONB;

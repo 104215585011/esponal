@@ -1,10 +1,15 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-11-30 21:21
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getAuthedUserId } from "@/lib/api-auth";
 import { getAuthOptions } from "@/lib/auth";
+import {
+  inferAudioExtension,
+  inferAudioMimeType,
+  isSupportedAudioFile
+} from "@/lib/import/audio-subtitles";
 import { parseEpubForReader } from "@/lib/import/epub";
 import { parsePdfForReader } from "@/lib/import/pdf";
 import { createImportedDocument } from "@/lib/import/service";
@@ -32,17 +37,28 @@ function inferKind(filename: string, mimeType: string, content?: Buffer) {
   const type = mimeType.toLowerCase();
   if (name.endsWith(".epub") || type.includes("epub")) return "epub";
   if (name.endsWith(".pdf") || type === CONTENT_TYPES.pdf) return "pdf";
+  if (isSupportedAudioFile(filename, mimeType)) return "audio";
   if (content && content.length >= 4) {
     if (content.subarray(0, 4).toString("ascii") === "%PDF") return "pdf";
     if (content[0] === 0x50 && content[1] === 0x4b && content[2] === 0x03 && content[3] === 0x04) {
       return "epub";
     }
+    if (
+      content.subarray(0, 3).toString("ascii") === "ID3" ||
+      (content[0] === 0xff && (content[1] & 0xe0) === 0xe0) ||
+      content.subarray(0, 4).toString("ascii") === "RIFF" ||
+      content.subarray(0, 4).toString("ascii") === "OggS"
+    ) {
+      return "audio";
+    }
   }
   return null;
 }
 
-function extensionForKind(kind: "epub" | "pdf") {
-  return kind === "epub" ? ".epub" : ".pdf";
+function extensionForKind(kind: "epub" | "pdf" | "audio", filename = "", mimeType = "") {
+  if (kind === "epub") return ".epub";
+  if (kind === "pdf") return ".pdf";
+  return inferAudioExtension(filename, mimeType);
 }
 
 function titleFromName(filename: string, title: unknown) {
@@ -64,6 +80,8 @@ export async function POST(request: Request) {
   let mimeType = "";
   let rawTitle: unknown = null;
   let rawLanguage: unknown = null;
+  let rawFolder: unknown = null;
+  let rawDurationSec: unknown = null;
   let inlineContent: Buffer;
 
   const contentTypeHeader = (request.headers.get("content-type") ?? "").toLowerCase();
@@ -74,6 +92,8 @@ export async function POST(request: Request) {
       title?: unknown;
       mimeType?: unknown;
       language?: unknown;
+      folder?: unknown;
+      durationSec?: unknown;
       fileBase64?: unknown;
     };
     try {
@@ -90,6 +110,8 @@ export async function POST(request: Request) {
     mimeType = typeof body.mimeType === "string" ? body.mimeType : "";
     rawTitle = body.title;
     rawLanguage = body.language;
+    rawFolder = body.folder;
+    rawDurationSec = body.durationSec;
   } else {
     let formData: FormData;
     try {
@@ -108,6 +130,8 @@ export async function POST(request: Request) {
     mimeType = blob.type || "";
     rawTitle = formData.get("title");
     rawLanguage = formData.get("language");
+    rawFolder = formData.get("folder");
+    rawDurationSec = formData.get("durationSec");
     inlineContent = Buffer.from(await blob.arrayBuffer());
   }
 
@@ -126,7 +150,7 @@ export async function POST(request: Request) {
   }
 
   const randomId = randomUUID().replace(/-/g, "");
-  const ossKey = `inline/${userId}/${randomId}${extensionForKind(kind)}`;
+  const ossKey = `inline/${userId}/${randomId}${extensionForKind(kind, filename, mimeType)}`;
 
   let unitCount = 0;
   if (kind === "epub") {
@@ -136,7 +160,7 @@ export async function POST(request: Request) {
     } catch {
       unitCount = 0;
     }
-  } else {
+  } else if (kind === "pdf") {
     try {
       const parsed = await parsePdfForReader(inlineContent);
       unitCount = parsed.unitCount;
@@ -146,6 +170,11 @@ export async function POST(request: Request) {
   }
 
   const language = await resolveRequestLanguage(request, rawLanguage, userId);
+  const folder = typeof rawFolder === "string" && rawFolder.trim() ? rawFolder.trim() : null;
+  const parsedDur = Number(rawDurationSec);
+  const durationSec = Number.isFinite(parsedDur) && parsedDur > 0 ? Math.round(parsedDur) : null;
+  const resolvedMime =
+    kind === "audio" ? inferAudioMimeType(filename, mimeType) : CONTENT_TYPES[kind];
 
   const denied = await checkAdminFeature(userId, "import");
   if (denied) return denied;
@@ -159,6 +188,9 @@ export async function POST(request: Request) {
     sizeBytes,
     inlineContent,
     unitCount,
+    folder,
+    mimeType: resolvedMime,
+    durationSec,
   });
 
   return NextResponse.json({ document });

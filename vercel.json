@@ -5,6 +5,9 @@
     "src/app/api/subtitle/route.ts": {
       "maxDuration": 60
     },
+    "src/app/api/import/[id]/subtitles/route.ts": {
+      "maxDuration": 60
+    },
     "src/app/api/tts/route.ts": {
       "maxDuration": 15
     }

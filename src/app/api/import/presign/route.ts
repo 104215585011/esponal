@@ -1,9 +1,11 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-11-30 21:21
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { getAuthOptions } from "@/lib/auth";
+import { inferAudioExtension, inferAudioMimeType } from "@/lib/import/audio-subtitles";
 import { presignPut } from "@/lib/storage/cos";
 
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
@@ -11,6 +13,7 @@ const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const CONTENT_TYPES = {
   epub: "application/epub+zip",
   pdf: "application/pdf",
+  audio: "audio/mpeg",
 } as const;
 
 function getUserId(session: unknown) {
@@ -20,13 +23,16 @@ function getUserId(session: unknown) {
     : null;
 }
 
-function extensionForKind(kind: "epub" | "pdf") {
-  return kind === "epub" ? ".epub" : ".pdf";
+function extensionForKind(kind: "epub" | "pdf" | "audio", filename = "", contentType = "") {
+  if (kind === "epub") return ".epub";
+  if (kind === "pdf") return ".pdf";
+  return inferAudioExtension(filename, contentType);
 }
 
 export async function POST(request: Request) {
-  const session = await getServerSession(getAuthOptions());
-  const userId = getUserId(session);
+  const userId =
+    (await getAuthedUserId(request)) ??
+    getUserId(await getServerSession(getAuthOptions()));
 
   if (!userId) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
@@ -40,7 +46,7 @@ export async function POST(request: Request) {
   }
 
   const kind = body.kind;
-  if (kind !== "epub" && kind !== "pdf") {
+  if (kind !== "epub" && kind !== "pdf" && kind !== "audio") {
     return NextResponse.json({ error: "unsupported_file_type" }, { status: 400 });
   }
 
@@ -56,12 +62,16 @@ export async function POST(request: Request) {
   const denied = await checkAdminFeature(userId, "import", false);
   if (denied) return denied;
 
+  const filename = typeof body.filename === "string" ? body.filename : "";
+  const rawContentType = typeof body.contentType === "string" ? body.contentType.trim() : "";
   const randomId = randomUUID().replace(/-/g, "");
-  const extension = extensionForKind(kind);
+  const extension = extensionForKind(kind, filename, rawContentType);
   const ossKey = `imports/${userId}/${randomId}${extension}`;
-  const contentType = typeof body.contentType === "string" && body.contentType.trim()
-    ? body.contentType
-    : CONTENT_TYPES[kind];
+  const contentType =
+    kind === "audio"
+      ? inferAudioMimeType(filename, rawContentType)
+      : rawContentType || CONTENT_TYPES[kind];
+
   const uploadUrl = await presignPut({
     key: ossKey,
     contentType,

@@ -301,6 +301,10 @@ model ImportedDocument {
   lastPosition  String       @default("")
   status        ImportStatus @default(ready)
   failReason    String?
+  folder        String?
+  mimeType      String?
+  durationSec   Int?
+  transcript    Json?
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @updatedAt
   user          User         @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -312,6 +316,7 @@ model ImportedDocument {
 enum ImportKind {
   epub
   pdf
+  audio
 }
 
 enum ImportStatus {

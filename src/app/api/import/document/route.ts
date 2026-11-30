@@ -1,9 +1,12 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-11-30 21:21
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { getAuthOptions } from "@/lib/auth";
+import { inferAudioMimeType } from "@/lib/import/audio-subtitles";
 import { createImportedDocument } from "@/lib/import/service";
+import { resolveRequestLanguage } from "@/lib/languages";
 
 function getUserId(session: unknown) {
   const maybeSession = session as { user?: { id?: unknown } } | null;
@@ -13,8 +16,9 @@ function getUserId(session: unknown) {
 }
 
 export async function POST(request: Request) {
-  const session = await getServerSession(getAuthOptions());
-  const userId = getUserId(session);
+  const userId =
+    (await getAuthedUserId(request)) ??
+    getUserId(await getServerSession(getAuthOptions()));
 
   if (!userId) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
@@ -26,6 +30,10 @@ export async function POST(request: Request) {
     ossKey?: unknown;
     sizeBytes?: unknown;
     unitCount?: unknown;
+    folder?: unknown;
+    mimeType?: unknown;
+    durationSec?: unknown;
+    language?: unknown;
   };
   try {
     body = await request.json();
@@ -33,7 +41,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "invalid_json" }, { status: 400 });
   }
 
-  if (body.kind !== "epub" && body.kind !== "pdf") {
+  if (body.kind !== "epub" && body.kind !== "pdf" && body.kind !== "audio") {
     return NextResponse.json({ error: "unsupported_file_type" }, { status: 400 });
   }
 
@@ -53,17 +61,33 @@ export async function POST(request: Request) {
   const unitCount = typeof body.unitCount === "number" && Number.isFinite(body.unitCount)
     ? Math.max(0, Math.floor(body.unitCount))
     : 0;
+  const folder = typeof body.folder === "string" && body.folder.trim() ? body.folder.trim() : null;
+  const durationSec =
+    typeof body.durationSec === "number" && Number.isFinite(body.durationSec) && body.durationSec > 0
+      ? Math.round(body.durationSec)
+      : null;
+  const mimeType =
+    body.kind === "audio"
+      ? inferAudioMimeType(ossKey, typeof body.mimeType === "string" ? body.mimeType : "")
+      : typeof body.mimeType === "string" && body.mimeType.trim()
+        ? body.mimeType.trim()
+        : null;
+  const language = await resolveRequestLanguage(request, body.language, userId);
 
   const denied = await checkAdminFeature(userId, "import");
   if (denied) return denied;
 
   const document = await createImportedDocument({
     userId,
+    language,
     title,
     kind: body.kind,
     ossKey,
     sizeBytes,
     unitCount,
+    folder,
+    mimeType,
+    durationSec,
   });
 
   return NextResponse.json({ document });

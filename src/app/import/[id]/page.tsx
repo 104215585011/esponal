@@ -1,8 +1,13 @@
-// Timestamp: 2026-06-09 12:50
+// Timestamp: 2026-11-30 21:25
 import { notFound, redirect } from "next/navigation";
 import { getServerSession } from "next-auth";
 import { getAuthOptions } from "@/lib/auth";
-import { getImportedDocumentByIdForUser } from "@/lib/import/service";
+import { sanitizeTranscriptCues } from "@/lib/import/audio-subtitles";
+import {
+  getImportedDocumentByIdForUser,
+  listImportedAudioSiblingsForUser
+} from "@/lib/import/service";
+import { AudioIntensivePlayer } from "./AudioIntensivePlayer";
 import { ImportReaderClient } from "./ImportReaderClient";
 
 export const dynamic = "force-dynamic";
@@ -30,6 +35,26 @@ export default async function ImportReaderPage({
 
   if (!document || document.status !== "ready") {
     notFound();
+  }
+
+  if (document.kind === "audio") {
+    const siblings = await listImportedAudioSiblingsForUser(
+      userId,
+      document.folder,
+      document.language
+    );
+    return (
+      <AudioIntensivePlayer
+        documentId={document.id}
+        durationSec={document.durationSec}
+        folder={document.folder}
+        initialTranscript={sanitizeTranscriptCues(document.transcript)}
+        language={document.language}
+        lastPosition={document.lastPosition}
+        siblings={siblings}
+        title={document.title}
+      />
+    );
   }
 
   return (

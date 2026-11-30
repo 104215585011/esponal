@@ -1,13 +1,20 @@
-// Timestamp: 2026-11-15 04:45
+// Timestamp: 2026-11-30 21:21
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getAuthedUserId } from "@/lib/api-auth";
 import { getAuthOptions } from "@/lib/auth";
+import { inferAudioMimeType } from "@/lib/import/audio-subtitles";
 import { getImportedDocumentFileByIdForUser } from "@/lib/import/service";
 import { presignGet } from "@/lib/storage/cos";
 
-function contentTypeForKind(kind: "epub" | "pdf") {
-  return kind === "pdf" ? "application/pdf" : "application/epub+zip";
+function contentTypeForDocument(doc: {
+  kind: "epub" | "pdf" | "audio";
+  mimeType?: string | null;
+  ossKey: string;
+}) {
+  if (doc.kind === "pdf") return "application/pdf";
+  if (doc.kind === "epub") return "application/epub+zip";
+  return inferAudioMimeType(doc.ossKey, doc.mimeType ?? "");
 }
 
 function toArrayBuffer(bytes: Uint8Array) {
@@ -44,7 +51,7 @@ export async function GET(
     return NextResponse.json({ error: "not_found" }, { status: 404 });
   }
 
-  const contentType = contentTypeForKind(document.kind);
+  const contentType = contentTypeForDocument(document);
   const rangeHeader = request.headers.get("range");
   if (document.inlineContent) {
     const range = parseRange(rangeHeader, document.inlineContent.byteLength);

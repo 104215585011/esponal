@@ -1,7 +1,8 @@
-// Timestamp: 2026-11-15 08:08
-import type { ImportKind } from "@prisma/client";
+// Timestamp: 2026-11-30 21:21
+import type { ImportKind, Prisma } from "@prisma/client";
 import { normalizeLanguage } from "@/lib/languages";
 import { prisma } from "@/lib/prisma";
+import type { AudioTranscriptCue } from "./audio-subtitles";
 
 const importedDocumentSelect = {
   id: true,
@@ -14,14 +15,27 @@ const importedDocumentSelect = {
   lastPosition: true,
   status: true,
   failReason: true,
+  folder: true,
+  mimeType: true,
+  durationSec: true,
   createdAt: true,
   updatedAt: true,
 } as const;
 
-const importedDocumentFileSelect = {
+const importedDocumentDetailSelect = {
   ...importedDocumentSelect,
+  transcript: true,
+} as const;
+
+const importedDocumentFileSelect = {
+  ...importedDocumentDetailSelect,
   inlineContent: true,
 } as const;
+
+function normalizeFolder(folder?: string | null): string | null {
+  const trimmed = typeof folder === "string" ? folder.trim().slice(0, 80) : "";
+  return trimmed || null;
+}
 
 export async function createImportedDocument(input: {
   userId: string;
@@ -32,6 +46,9 @@ export async function createImportedDocument(input: {
   sizeBytes: number;
   inlineContent?: Buffer;
   unitCount?: number;
+  folder?: string | null;
+  mimeType?: string | null;
+  durationSec?: number | null;
 }) {
   return prisma.importedDocument.create({
     data: {
@@ -43,6 +60,12 @@ export async function createImportedDocument(input: {
       sizeBytes: input.sizeBytes,
       inlineContent: input.inlineContent,
       unitCount: input.unitCount ?? 0,
+      folder: normalizeFolder(input.folder),
+      mimeType: input.mimeType?.trim() || null,
+      durationSec:
+        typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0
+          ? Math.round(input.durationSec)
+          : null,
       status: "ready",
     },
     select: importedDocumentSelect,
@@ -68,7 +91,7 @@ export async function listImportedDocumentsForUser(userId: string, language?: st
 }
 
 export async function listImportedArticlesForUser(userId: string, language?: string) {
-  return prisma.importedDocument.findMany({
+  const rows = await prisma.importedDocument.findMany({
     where: {
       userId,
       ...(language ? { language: normalizeLanguage(language) } : {}),
@@ -78,12 +101,42 @@ export async function listImportedArticlesForUser(userId: string, language?: str
     orderBy: { createdAt: "desc" },
     select: importedDocumentSelect,
   });
+  return rows.map((row) => ({
+    ...row,
+    kind: row.kind === "epub" ? ("epub" as const) : ("pdf" as const),
+  }));
+}
+
+export async function listImportedAudioSiblingsForUser(
+  userId: string,
+  folder: string | null | undefined,
+  language?: string
+) {
+  return prisma.importedDocument.findMany({
+    where: {
+      userId,
+      kind: "audio",
+      status: "ready",
+      ...(folder ? { folder } : { folder: null }),
+      ...(language ? { language: normalizeLanguage(language) } : {})
+    },
+    orderBy: [{ title: "asc" }, { createdAt: "asc" }],
+    select: {
+      id: true,
+      title: true,
+      folder: true,
+      durationSec: true,
+      unitCount: true,
+      lastPosition: true,
+      language: true,
+    },
+  });
 }
 
 export async function getImportedDocumentByIdForUser(userId: string, documentId: string) {
   return prisma.importedDocument.findFirst({
     where: { id: documentId, userId },
-    select: importedDocumentSelect,
+    select: importedDocumentDetailSelect,
   });
 }
 
@@ -109,6 +162,7 @@ export async function updateImportedDocumentProgress(input: {
   documentId: string;
   lastPosition: string;
   unitCount?: number;
+  durationSec?: number;
 }) {
   const document = await prisma.importedDocument.findFirst({
     where: { id: input.documentId, userId: input.userId },
@@ -123,8 +177,73 @@ export async function updateImportedDocumentProgress(input: {
     where: { id: document.id },
     data: {
       lastPosition: input.lastPosition,
-      unitCount: input.unitCount,
+      ...(typeof input.unitCount === "number" ? { unitCount: input.unitCount } : {}),
+      ...(typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0
+        ? { durationSec: Math.round(input.durationSec) }
+        : {}),
     },
     select: importedDocumentSelect,
+  });
+}
+
+export async function updateImportedDocumentTranscript(input: {
+  userId: string;
+  documentId: string;
+  transcript: AudioTranscriptCue[];
+  durationSec?: number;
+}) {
+  const document = await prisma.importedDocument.findFirst({
+    where: { id: input.documentId, userId: input.userId },
+    select: { id: true },
+  });
+
+  if (!document) {
+    return null;
+  }
+
+  return prisma.importedDocument.update({
+    where: { id: document.id },
+    data: {
+      transcript: input.transcript as unknown as Prisma.InputJsonValue,
+      unitCount: input.transcript.length,
+      ...(typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0
+        ? { durationSec: Math.round(input.durationSec) }
+        : {}),
+    },
+    select: importedDocumentDetailSelect,
+  });
+}
+
+export async function updateImportedDocumentMeta(input: {
+  userId: string;
+  documentId: string;
+  title?: string;
+  folder?: string | null;
+  durationSec?: number;
+}) {
+  const document = await prisma.importedDocument.findFirst({
+    where: { id: input.documentId, userId: input.userId },
+    select: { id: true },
+  });
+
+  if (!document) {
+    return null;
+  }
+
+  const data: Prisma.ImportedDocumentUpdateInput = {};
+  if (typeof input.title === "string" && input.title.trim()) {
+    data.title = input.title.trim().slice(0, 120);
+  }
+  if (input.folder !== undefined) {
+    data.folder = normalizeFolder(input.folder);
+  }
+  if (typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0) {
+    data.durationSec = Math.round(input.durationSec);
+  }
+
+  return prisma.importedDocument.update({
+    where: { id: document.id },
+    data,
+    select: importedDocumentDetailSelect,
   });
 }
