@@ -244,3 +244,143 @@ export function parseSubtitleText(raw: string, durationSec?: number | null): Aud
 
   return sanitizeTranscriptCues(cues);
 }
+
+type DashScopeAsrWord = {
+  begin_time?: number;
+  end_time?: number;
+  text?: string;
+  punctuation?: string;
+};
+
+type DashScopeAsrSentence = {
+  begin_time?: number;
+  end_time?: number;
+  text?: string;
+  words?: DashScopeAsrWord[];
+};
+
+type DashScopeAsrPayload = {
+  properties?: {
+    original_duration_in_milliseconds?: number;
+  };
+  transcripts?: Array<{
+    channel_id?: number;
+    content_duration_in_milliseconds?: number;
+    sentences?: DashScopeAsrSentence[];
+  }>;
+};
+
+function splitLongAsrSentenceByWords(sentence: DashScopeAsrSentence): AudioTranscriptCue[] | null {
+  const words = Array.isArray(sentence.words) ? sentence.words : [];
+  if (words.length < 6) return null;
+
+  const chunks: Array<{ startMs: number; endMs: number; parts: string[] }> = [];
+  let current: { startMs: number; endMs: number; parts: string[] } | null = null;
+
+  for (const w of words) {
+    const rawPiece = `${typeof w.text === "string" ? w.text : ""}${typeof w.punctuation === "string" ? w.punctuation : ""}`;
+    if (!rawPiece.trim()) continue;
+    const b = typeof w.begin_time === "number" && Number.isFinite(w.begin_time) ? w.begin_time : null;
+    const e = typeof w.end_time === "number" && Number.isFinite(w.end_time) ? w.end_time : null;
+    if (b === null || e === null) continue;
+
+    if (!current) {
+      current = { startMs: b, endMs: Math.max(b + 100, e), parts: [rawPiece] };
+    } else {
+      current.endMs = Math.max(current.endMs, e);
+      current.parts.push(rawPiece);
+    }
+
+    const joined = current.parts.join("").replace(/\s+/g, " ").trim();
+    const durMs = current.endMs - current.startMs;
+    const endsSentence = /[.!?;。！？]$/.test(joined);
+    const endsClause = /[,，:]$/.test(joined);
+
+    if (endsSentence || (endsClause && (joined.length >= 90 || durMs >= 8000)) || joined.length >= 150) {
+      chunks.push(current);
+      current = null;
+    }
+  }
+
+  if (current) {
+    if (chunks.length > 0 && current.parts.join("").trim().length < 14) {
+      const prev = chunks[chunks.length - 1];
+      prev.endMs = Math.max(prev.endMs, current.endMs);
+      prev.parts.push(...current.parts);
+    } else {
+      chunks.push(current);
+    }
+  }
+
+  if (chunks.length <= 1) return null;
+
+  return chunks
+    .map((chunk) => ({
+      start: Number((Math.max(0, chunk.startMs) / 1000).toFixed(2)),
+      dur: Number(Math.max(0.4, (chunk.endMs - chunk.startMs) / 1000).toFixed(2)),
+      text: chunk.parts.join("").replace(/\s+/g, " ").trim()
+    }))
+    .filter((c) => c.text.length > 0);
+}
+
+/**
+ * 解析 DashScope 文件转写（qwen3-asr-flash-filetrans / fun-asr）JSON，
+ * 保留真实毫秒级声学时间戳并按句切分。
+ */
+export function parseDashScopeAsrTranscriptJson(raw: unknown): {
+  cues: AudioTranscriptCue[];
+  durationSec: number;
+} {
+  if (!raw || typeof raw !== "object") {
+    return { cues: [], durationSec: 0 };
+  }
+  const payload = raw as DashScopeAsrPayload;
+  const transcripts = Array.isArray(payload.transcripts) ? payload.transcripts : [];
+  const primary =
+    transcripts.find((t) => t.channel_id === 0 && Array.isArray(t.sentences) && t.sentences.length > 0) ??
+    transcripts.find((t) => Array.isArray(t.sentences) && t.sentences.length > 0);
+
+  const sentences = primary?.sentences ?? [];
+  const cues: AudioTranscriptCue[] = [];
+  let maxEndMs = 0;
+
+  for (const s of sentences) {
+    const text = typeof s.text === "string" ? s.text.replace(/\s+/g, " ").trim() : "";
+    if (!text) continue;
+    const beginMs =
+      typeof s.begin_time === "number" && Number.isFinite(s.begin_time) ? Math.max(0, s.begin_time) : 0;
+    const endMs =
+      typeof s.end_time === "number" && Number.isFinite(s.end_time) && s.end_time > beginMs
+        ? s.end_time
+        : beginMs + Math.max(1200, Math.round((text.length / 13) * 1000));
+    if (endMs > maxEndMs) maxEndMs = endMs;
+
+    const durSec = (endMs - beginMs) / 1000;
+    if (text.length > 130 || durSec > 11) {
+      const split = splitLongAsrSentenceByWords(s);
+      if (split && split.length > 1) {
+        cues.push(...split);
+        continue;
+      }
+    }
+
+    cues.push({
+      start: Number((beginMs / 1000).toFixed(2)),
+      dur: Number(Math.max(0.4, durSec).toFixed(2)),
+      text
+    });
+  }
+
+  const propMs = payload.properties?.original_duration_in_milliseconds;
+  const durationSec =
+    typeof propMs === "number" && Number.isFinite(propMs) && propMs > 0
+      ? Math.round(propMs / 1000)
+      : maxEndMs > 0
+        ? Math.ceil(maxEndMs / 1000)
+        : 0;
+
+  return {
+    cues: sanitizeTranscriptCues(cues),
+    durationSec
+  };
+}

@@ -7,6 +7,7 @@ import {
   inferAudioMimeType,
   isSupportedAudioFile,
   mergeTranscriptWindowCues,
+  parseDashScopeAsrTranscriptJson,
   parseSubtitleText,
   sanitizeTranscriptCues
 } from "../src/lib/import/audio-parser.ts";
@@ -128,4 +129,35 @@ test("audio AI subtitles bill credits by duration (0.5/min) and import library c
   assert.match(libraryPage, /AudioAlbumShelf/);
   assert.match(albumShelf, /COLLAPSE_THRESHOLD/);
   assert.match(albumShelf, /aria-expanded/);
+});
+
+test("parseDashScopeAsrTranscriptJson extracts millisecond-aligned cues and duration cleanly", () => {
+  const sample = {
+    properties: { original_duration_in_milliseconds: 14736 },
+    transcripts: [
+      {
+        channel_id: 0,
+        sentences: [
+          {
+            begin_time: 160,
+            end_time: 2880,
+            text: "El asado es la comida más típica de Argentina."
+          },
+          {
+            begin_time: 3200,
+            end_time: 7450,
+            text: "Los fines de semana las familias se reúnen."
+          }
+        ]
+      }
+    ]
+  };
+  const parsed = parseDashScopeAsrTranscriptJson(sample);
+  assert.equal(parsed.durationSec, 15);
+  assert.equal(parsed.cues.length, 2);
+  assert.equal(parsed.cues[0].start, 0.16);
+  assert.equal(parsed.cues[0].dur, 2.72);
+  assert.equal(parsed.cues[0].text, "El asado es la comida más típica de Argentina.");
+  assert.equal(parsed.cues[1].start, 3.2);
+  assert.equal(parsed.cues[1].dur, 4.25);
 });

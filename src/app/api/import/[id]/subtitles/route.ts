@@ -8,6 +8,7 @@ import { getAuthOptions } from "@/lib/auth";
 import { calculateAudioSubtitleCostMinor, toDisplay } from "@/lib/credits/config";
 import { requireCredits } from "@/lib/credits/runtime";
 import { spendCredits } from "@/lib/credits/service";
+import { buildSignedAsrFileUrl } from "@/lib/import/asr-token";
 import {
   AUDIO_DEFAULT_SLICE_BYTES,
   AUDIO_MAX_SLICE_BYTES,
@@ -18,6 +19,7 @@ import {
   sanitizeTranscriptCues,
   sliceAudioBufferForWindow,
   transcribeAudioSliceWithDashScope,
+  transcribeAudioUrlWithDashScopeAsr,
   type AudioTranscriptCue
 } from "@/lib/import/audio-subtitles";
 import {
@@ -162,6 +164,110 @@ export async function POST(
 
   const denied = await checkAdminFeature(userId, "subtitle");
   if (denied) return denied;
+
+  // 优先走整轨高精度 ASR（qwen3-asr-flash-filetrans + DeepSeek 上下文翻译）：
+  // 真实毫秒级声学时间戳，不切碎 MP3 帧，一条 1–3 分钟教材音频约 5–10 秒一次完成。
+  if (windowStartSec === 0) {
+    const reqOrigin = new URL(request.url).origin;
+    const publicOrigin = !/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?$/i.test(reqOrigin)
+      ? reqOrigin
+      : (process.env.NEXTAUTH_URL?.trim() || "");
+    const signedFileUrl = publicOrigin
+      ? buildSignedAsrFileUrl({
+          origin: publicOrigin,
+          documentId: document.id,
+          userId
+        })
+      : null;
+
+    if (signedFileUrl) {
+      const estDurationSec =
+        durationSec > 0
+          ? durationSec
+          : Math.max(30, Math.round(document.sizeBytes / 16_000));
+      const estCostMinor = calculateAudioSubtitleCostMinor(estDurationSec);
+      const fullGuard = await requireCredits(userId, estCostMinor);
+      if (!fullGuard.ok) {
+        const code = fullGuard.code;
+        const status = code === "UNAUTHORIZED" ? 401 : 402;
+        return NextResponse.json(
+          {
+            error: {
+              code,
+              message:
+                code === "UNAUTHORIZED"
+                  ? "请先登录后再生成字幕"
+                  : "配额不足，请先充值或等待下月刷新"
+            }
+          },
+          { status }
+        );
+      }
+
+      const fullAsr = await withApiUsage(userId, () =>
+        transcribeAudioUrlWithDashScopeAsr({
+          fileUrl: signedFileUrl,
+          language: document.language,
+          translate: true
+        })
+      );
+
+      if (fullAsr.ok && fullAsr.cues.length > 0) {
+        const finalDurationSec =
+          fullAsr.durationSec > 0
+            ? fullAsr.durationSec
+            : durationSec > 0
+              ? durationSec
+              : estDurationSec;
+        const finalCostMinor = calculateAudioSubtitleCostMinor(finalDurationSec);
+
+        await updateImportedDocumentTranscript({
+          userId,
+          documentId: document.id,
+          transcript: fullAsr.cues,
+          durationSec: finalDurationSec
+        });
+
+        let chargedCredits = 0;
+        let balanceDisplay: number | undefined;
+        if (finalCostMinor > 0) {
+          const spendResult = await spendCredits(
+            userId,
+            finalCostMinor,
+            "audio_subtitle",
+            `${document.id}:full`
+          );
+          if (spendResult.ok) {
+            chargedCredits = toDisplay(finalCostMinor);
+            balanceDisplay = toDisplay(spendResult.balanceMinor);
+          }
+        }
+
+        return NextResponse.json({
+          cues: fullAsr.cues,
+          windowStartSec: 0,
+          windowEndSec: finalDurationSec,
+          nextStartSec: null,
+          done: true,
+          cached: false,
+          engine: fullAsr.engine,
+          chargedCredits,
+          ...(balanceDisplay !== undefined ? { balanceDisplay } : {})
+        });
+      }
+
+      if (!fullAsr.ok && fullAsr.error === "subtitle_ai_unconfigured") {
+        return NextResponse.json(
+          { error: fullAsr.error, detail: fullAsr.detail },
+          { status: fullAsr.status }
+        );
+      }
+      console.warn(
+        "[import/subtitles] full ASR fallback to slice mode:",
+        fullAsr.ok ? "empty_cues" : `${fullAsr.error}:${fullAsr.detail ?? ""}`
+      );
+    }
+  }
 
   const mimeType = inferAudioMimeType(document.ossKey, document.mimeType ?? "");
   const sliceResult = document.inlineContent

@@ -1,10 +1,12 @@
-// Timestamp: 2026-11-30 21:27
+// Timestamp: 2026-11-30 23:48
 import { meteredFetch } from "@/lib/api-usage";
 import { normalizeLanguage } from "@/lib/languages";
 import { parseId3v2Size } from "@/lib/podcast-transcript";
 import { isConfiguredSecret } from "@/lib/talk/env";
+import { translateTextToZh } from "@/lib/translate";
 import {
   dashscopeFormatFromMime,
+  parseDashScopeAsrTranscriptJson,
   sanitizeTranscriptCues,
   type AudioTranscriptCue
 } from "./audio-parser";
@@ -13,11 +15,331 @@ export * from "./audio-parser";
 
 export const DASHSCOPE_COMPAT_URL =
   "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+export const DASHSCOPE_ASR_URL =
+  "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/transcription";
+export const DASHSCOPE_TASKS_URL =
+  "https://dashscope.aliyuncs.com/api/v1/tasks";
 const OMNI_MODEL = process.env.DASHSCOPE_OMNI_MODEL?.trim() || "qwen3-omni-flash";
+const FILETRANS_MODEL =
+  process.env.DASHSCOPE_ASR_MODEL?.trim() || "qwen3-asr-flash-filetrans";
 
 export const AUDIO_SLICE_WINDOW_SEC = 30;
 export const AUDIO_DEFAULT_SLICE_BYTES = 260 * 1024;
 export const AUDIO_MAX_SLICE_BYTES = 460 * 1024;
+
+function langDisplayNameFor(lang: string): string {
+  const normalized = normalizeLanguage(lang);
+  if (normalized === "de") return "German";
+  if (normalized === "en") return "English";
+  if (normalized === "fr") return "French";
+  if (normalized === "ja") return "Japanese";
+  return "Spanish";
+}
+
+async function translateBatchWithLlm(
+  texts: string[],
+  language: string
+): Promise<string[] | null> {
+  if (texts.length === 0) return [];
+
+  const deepseekKey = process.env.DEEPSEEK_API_KEY?.trim();
+  const dashscopeKey = process.env.DASHSCOPE_API_KEY?.trim();
+
+  const useDeepSeek = isConfiguredSecret(deepseekKey) && Boolean(deepseekKey);
+  const useDashScope = !useDeepSeek && isConfiguredSecret(dashscopeKey) && Boolean(dashscopeKey);
+  if (!useDeepSeek && !useDashScope) return null;
+
+  const provider = useDeepSeek ? "deepseek" : "dashscope";
+  const apiKey = useDeepSeek ? deepseekKey! : dashscopeKey!;
+  const url = useDeepSeek
+    ? `${(process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com").replace(/\/+$/, "")}/v1/chat/completions`
+    : DASHSCOPE_COMPAT_URL;
+  const model = useDeepSeek
+    ? process.env.DEEPSEEK_MODEL?.trim() || "deepseek-chat"
+    : process.env.DASHSCOPE_MODEL?.trim() || "qwen-plus";
+
+  const sourceName = langDisplayNameFor(language);
+  const indexed = texts.map((text, i) => ({ i, text }));
+
+  try {
+    const res = await meteredFetch(
+      { provider, feature: "import_audio_subtitles_translate", unit: "tokens" },
+      url,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+          messages: [
+            {
+              role: "system",
+              content: [
+                `You translate chronological ${sourceName} language-learning audio lines into natural, accurate Simplified Chinese.`,
+                "Use surrounding lines for dialogue context and natural pronouns.",
+                'Return ONLY valid JSON: {"translations":["中文1","中文2",...]} with the exact same length and order as the input array.',
+                "Every entry must be real Simplified Chinese (never empty or untranslated)."
+              ].join(" ")
+            },
+            {
+              role: "user",
+              content: JSON.stringify({ lines: indexed.map((item) => item.text) })
+            }
+          ]
+        }),
+        signal: AbortSignal.timeout(22_000)
+      },
+      true
+    );
+
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const raw = data.choices?.[0]?.message?.content?.trim() ?? "";
+    const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    const parsed = JSON.parse(cleaned) as { translations?: unknown };
+    if (!Array.isArray(parsed.translations) || parsed.translations.length !== texts.length) {
+      return null;
+    }
+    return parsed.translations.map((item) => (typeof item === "string" ? item.trim() : ""));
+  } catch {
+    return null;
+  }
+}
+
+export async function attachChineseTranslationsToCues(
+  cues: AudioTranscriptCue[],
+  language: string
+): Promise<AudioTranscriptCue[]> {
+  if (cues.length === 0) return cues;
+  const result = cues.map((cue) => ({ ...cue }));
+  const CHUNK_SIZE = 35;
+
+  for (let offset = 0; offset < result.length; offset += CHUNK_SIZE) {
+    const slice = result.slice(offset, offset + CHUNK_SIZE);
+    const translations = await translateBatchWithLlm(
+      slice.map((c) => c.text),
+      language
+    );
+    if (translations) {
+      for (let i = 0; i < slice.length; i += 1) {
+        const zh = translations[i]?.trim();
+        if (zh) {
+          result[offset + i].zh = zh;
+        }
+      }
+    } else {
+      // Fallback: per-line translate (bounded concurrency) for up to 20 lines
+      const limit = Math.min(slice.length, 20);
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(4, limit) }, async () => {
+        while (cursor < limit) {
+          const i = cursor;
+          cursor += 1;
+          try {
+            const tr = await translateTextToZh(slice[i].text, language);
+            if (tr?.translation) {
+              result[offset + i].zh = tr.translation;
+            }
+          } catch {
+            // keep cue without zh
+          }
+        }
+      });
+      await Promise.all(workers);
+    }
+  }
+
+  return result;
+}
+
+async function runDashScopeFiletransJob(input: {
+  apiKey: string;
+  model: string;
+  fileUrl: string;
+  language: string;
+  maxWaitMs: number;
+}): Promise<
+  | { ok: true; cues: AudioTranscriptCue[]; durationSec: number; model: string }
+  | { ok: false; status: number; error: string; detail?: string }
+> {
+  const lang = normalizeLanguage(input.language);
+  const isQwenFiletrans = input.model.startsWith("qwen");
+  const body = isQwenFiletrans
+    ? {
+        model: input.model,
+        input: { file_url: input.fileUrl },
+        parameters: {
+          enable_itn: false,
+          enable_words: true,
+          language: lang
+        }
+      }
+    : {
+        model: input.model,
+        input: { file_urls: [input.fileUrl] },
+        parameters: {
+          language_hints: [lang]
+        }
+      };
+
+  let submitRes: Response;
+  try {
+    submitRes = await meteredFetch(
+      { provider: "dashscope", feature: "import_audio_asr", unit: "calls", units: 1 },
+      DASHSCOPE_ASR_URL,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${input.apiKey}`,
+          "Content-Type": "application/json",
+          "X-DashScope-Async": "enable"
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(12_000)
+      }
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      status: 504,
+      error: "asr_submit_timeout",
+      detail: err instanceof Error ? err.message : "timeout"
+    };
+  }
+
+  const submitData = (await submitRes.json().catch(() => ({}))) as {
+    output?: { task_id?: string };
+    message?: string;
+    code?: string;
+  };
+  const taskId = submitData.output?.task_id;
+  if (!submitRes.ok || !taskId) {
+    return {
+      ok: false,
+      status: 502,
+      error: "asr_submit_failed",
+      detail: submitData.message || submitData.code || String(submitRes.status)
+    };
+  }
+
+  const deadline = Date.now() + input.maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    let pollRes: Response;
+    try {
+      pollRes = await fetch(`${DASHSCOPE_TASKS_URL}/${encodeURIComponent(taskId)}`, {
+        headers: { Authorization: `Bearer ${input.apiKey}` },
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000)
+      });
+    } catch {
+      continue;
+    }
+
+    const pollData = (await pollRes.json().catch(() => ({}))) as {
+      output?: {
+        task_status?: string;
+        message?: string;
+        result?: { transcription_url?: string };
+        results?: Array<{ transcription_url?: string; subtask_status?: string; message?: string }>;
+      };
+    };
+    const taskStatus = pollData.output?.task_status;
+    if (taskStatus === "FAILED") {
+      const reason =
+        pollData.output?.message ||
+        pollData.output?.results?.[0]?.message ||
+        "asr_task_failed";
+      return { ok: false, status: 502, error: "asr_task_failed", detail: reason.slice(0, 160) };
+    }
+    if (taskStatus === "SUCCEEDED") {
+      const transcriptionUrl =
+        pollData.output?.result?.transcription_url ||
+        pollData.output?.results?.[0]?.transcription_url;
+      if (!transcriptionUrl) {
+        return { ok: false, status: 502, error: "asr_missing_result_url" };
+      }
+      const txRes = await fetch(transcriptionUrl, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(12_000)
+      });
+      if (!txRes.ok) {
+        return { ok: false, status: 502, error: "asr_result_fetch_failed" };
+      }
+      const txJson = await txRes.json();
+      const parsed = parseDashScopeAsrTranscriptJson(txJson);
+      return {
+        ok: true,
+        cues: parsed.cues,
+        durationSec: parsed.durationSec,
+        model: input.model
+      };
+    }
+  }
+
+  return { ok: false, status: 504, error: "asr_poll_timeout" };
+}
+
+/**
+ * 整轨高质量语音转写：优先 DashScope `qwen3-asr-flash-filetrans`（毫秒级声学时间戳 + 完整标点大小写），
+ * 失败回退 `fun-asr`，随后由 DeepSeek 一次性结合上下文批量翻译成自然中文。
+ */
+export async function transcribeAudioUrlWithDashScopeAsr(input: {
+  fileUrl: string;
+  language: string;
+  translate?: boolean;
+}): Promise<
+  | { ok: true; cues: AudioTranscriptCue[]; durationSec: number; engine: string }
+  | { ok: false; status: number; error: string; detail?: string }
+> {
+  const apiKey = process.env.DASHSCOPE_API_KEY?.trim();
+  if (!isConfiguredSecret(apiKey) || !apiKey) {
+    return { ok: false, status: 503, error: "subtitle_ai_unconfigured" };
+  }
+
+  let asr = await runDashScopeFiletransJob({
+    apiKey,
+    model: FILETRANS_MODEL,
+    fileUrl: input.fileUrl,
+    language: input.language,
+    maxWaitMs: 32_000
+  });
+
+  if ((!asr.ok || asr.cues.length === 0) && FILETRANS_MODEL !== "fun-asr") {
+    const fallback = await runDashScopeFiletransJob({
+      apiKey,
+      model: "fun-asr",
+      fileUrl: input.fileUrl,
+      language: input.language,
+      maxWaitMs: 22_000
+    });
+    if (fallback.ok && fallback.cues.length > 0) {
+      asr = fallback;
+    }
+  }
+
+  if (!asr.ok) {
+    return asr;
+  }
+
+  const cues =
+    input.translate === false
+      ? asr.cues
+      : await attachChineseTranslationsToCues(asr.cues, input.language);
+
+  return {
+    ok: true,
+    cues,
+    durationSec: asr.durationSec,
+    engine: asr.model
+  };
+}
 
 function parseOmniCuesJson(raw: string, windowStartSec: number, windowSec: number): AudioTranscriptCue[] {
   const cleaned = raw

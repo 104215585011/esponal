@@ -1,8 +1,9 @@
-// Timestamp: 2026-11-30 21:21
+// Timestamp: 2026-11-30 23:47
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getAuthedUserId } from "@/lib/api-auth";
 import { getAuthOptions } from "@/lib/auth";
+import { verifyAsrFileRequest } from "@/lib/import/asr-token";
 import { inferAudioMimeType } from "@/lib/import/audio-subtitles";
 import { getImportedDocumentFileByIdForUser } from "@/lib/import/service";
 import { presignGet } from "@/lib/storage/cos";
@@ -39,6 +40,7 @@ export async function GET(
   const userId =
     (await getAuthedUserId(request)) ??
     ((await getServerSession(getAuthOptions()))?.user as { id?: string } | undefined)?.id ??
+    verifyAsrFileRequest(request, context.params.id) ??
     null;
 
   if (!userId) {
