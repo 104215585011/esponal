@@ -75,9 +75,18 @@ function tokenizeLine(text: string): string[] {
 }
 
 function findActiveCueIndex(cues: AudioTranscriptCue[], timeSec: number): number {
+  if (cues.length === 0) return -1;
+  // 1. Strict interval match: currently inside [start, end)
+  for (let i = 0; i < cues.length; i += 1) {
+    const start = cues[i].start;
+    const end = start + Math.max(0.2, cues[i].dur);
+    if (timeSec >= start && timeSec < end) {
+      return i;
+    }
+  }
+  // 2. Silent gap between sentences: stay on the sentence that just finished, never jump early
   for (let i = cues.length - 1; i >= 0; i -= 1) {
-    const cue = cues[i];
-    if (timeSec >= cue.start && timeSec <= cue.start + cue.dur + 0.15) {
+    if (timeSec >= cues[i].start + Math.max(0.2, cues[i].dur)) {
       return i;
     }
   }
@@ -105,6 +114,7 @@ export function AudioIntensivePlayer({
   const [currentTime, setCurrentTime] = useState(() => parseSavedAudioSec(lastPosition));
   const [duration, setDuration] = useState(initialDurationSec ?? 0);
   const [rate, setRate] = useState<number>(1.0);
+  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
   const [displayMode, setDisplayMode] = useState<DisplayMode>("bilingual");
   const [loopActiveCue, setLoopActiveCue] = useState(false);
   const [loopIndex, setLoopIndex] = useState<number | null>(null);
@@ -147,8 +157,8 @@ export function AudioIntensivePlayer({
       : null;
 
   const activeCueIndex = useMemo(
-    () => findActiveCueIndex(cues, currentTime),
-    [cues, currentTime]
+    () => findActiveCueIndex(cues, currentTime + subtitleOffsetSec),
+    [cues, currentTime, subtitleOffsetSec]
   );
 
   // Persist audio playback progress periodically
@@ -654,6 +664,36 @@ export function AudioIntensivePlayer({
                 <Repeat className="h-3.5 w-3.5" aria-hidden />
                 {loopActiveCue ? "循环本句中" : "单句循环"}
               </button>
+
+              {/* 字幕时间微调（应对 VBR 偏移或片头静音） */}
+              <div className="inline-flex items-center rounded-full border border-zinc-200 bg-white p-0.5 text-[11px] font-semibold text-zinc-600">
+                <button
+                  className="rounded-full px-2 py-1 hover:bg-zinc-100"
+                  onClick={() => setSubtitleOffsetSec((v) => Number((v - 0.5).toFixed(1)))}
+                  title="字幕提前出现时点此延后匹配"
+                  type="button"
+                >
+                  -0.5s
+                </button>
+                <button
+                  className="px-1.5 py-1 text-zinc-500 hover:text-zinc-900"
+                  onClick={() => setSubtitleOffsetSec(0)}
+                  title="重置字幕时间偏移"
+                  type="button"
+                >
+                  {subtitleOffsetSec === 0
+                    ? "对齐"
+                    : `${subtitleOffsetSec > 0 ? "+" : ""}${subtitleOffsetSec.toFixed(1)}s`}
+                </button>
+                <button
+                  className="rounded-full px-2 py-1 hover:bg-zinc-100"
+                  onClick={() => setSubtitleOffsetSec((v) => Number((v + 0.5).toFixed(1)))}
+                  title="字幕偏慢时点此提前匹配"
+                  type="button"
+                >
+                  +0.5s
+                </button>
+              </div>
             </div>
           </div>
 

@@ -30,8 +30,11 @@ function parseOmniCuesJson(raw: string, windowStartSec: number, windowSec: numbe
 
   try {
     const arr = JSON.parse(slice) as Array<{
+      startSec?: unknown;
+      endSec?: unknown;
       offsetSec?: unknown;
       start?: unknown;
+      end?: unknown;
       es?: unknown;
       text?: unknown;
       zh?: unknown;
@@ -40,12 +43,27 @@ function parseOmniCuesJson(raw: string, windowStartSec: number, windowSec: numbe
 
     const valid = arr
       .map((item) => {
-        const rel =
-          typeof item.offsetSec === "number" && Number.isFinite(item.offsetSec)
-            ? Math.max(0, item.offsetSec)
-            : typeof item.start === "number" && Number.isFinite(item.start)
-              ? Math.max(0, item.start)
-              : 0;
+        const rawStart =
+          typeof item.startSec === "number" && Number.isFinite(item.startSec)
+            ? item.startSec
+            : typeof item.offsetSec === "number" && Number.isFinite(item.offsetSec)
+              ? item.offsetSec
+              : typeof item.start === "number" && Number.isFinite(item.start)
+                ? item.start
+                : 0;
+        const relStart = Math.max(0, Math.min(rawStart, Math.max(0, windowSec - 0.5)));
+
+        const rawEnd =
+          typeof item.endSec === "number" && Number.isFinite(item.endSec)
+            ? item.endSec
+            : typeof item.end === "number" && Number.isFinite(item.end)
+              ? item.end
+              : null;
+        const relEnd =
+          rawEnd !== null && rawEnd > relStart + 0.3
+            ? Math.min(rawEnd, windowSec)
+            : null;
+
         const text =
           typeof item.es === "string"
             ? item.es.trim()
@@ -53,16 +71,25 @@ function parseOmniCuesJson(raw: string, windowStartSec: number, windowSec: numbe
               ? item.text.trim()
               : "";
         const zh = typeof item.zh === "string" ? item.zh.trim() : "";
-        return { rel: Math.min(rel, Math.max(0, windowSec - 0.5)), text, zh };
+        return { relStart, relEnd, text, zh };
       })
-      .filter((item) => item.text.length > 0);
+      .filter((item) => item.text.length > 0)
+      .sort((a, b) => a.relStart - b.relStart);
 
     return sanitizeTranscriptCues(
       valid.map((item, idx) => {
-        const nextRel = valid[idx + 1]?.rel ?? windowSec;
+        const nextStart = valid[idx + 1]?.relStart ?? windowSec;
+        const estimatedEnd = Math.min(
+          nextStart,
+          item.relStart + Math.max(1.4, item.text.length / 13)
+        );
+        const boundedEnd =
+          item.relEnd !== null
+            ? Math.min(item.relEnd, nextStart)
+            : estimatedEnd;
         return {
-          start: Number((windowStartSec + item.rel).toFixed(2)),
-          dur: Number(Math.max(1.2, nextRel - item.rel).toFixed(2)),
+          start: Number((windowStartSec + item.relStart).toFixed(2)),
+          dur: Number(Math.max(0.6, boundedEnd - item.relStart).toFixed(2)),
           text: item.text,
           ...(item.zh ? { zh: item.zh } : {})
         };
@@ -159,7 +186,8 @@ export async function transcribeAudioSliceWithDashScope(input: {
               content: [
                 `Transcribe this ~${input.actualWindowSec}s ${langDisplayName} language-learning audio clip sentence by sentence into chronological cues paired with natural Simplified Chinese translations.`,
                 "Keep every spoken sentence verbatim with accurate punctuation.",
-                'Output ONLY a valid JSON array: [{"offsetSec":0,"es":"...","zh":"..."}].'
+                `For each cue, give accurate relative startSec and endSec in seconds within [0, ${input.actualWindowSec}] matching when speech actually begins and ends (skip intro music/silence and preserve pauses between sentences).`,
+                'Output ONLY a valid JSON array: [{"startSec":1.2,"endSec":5.8,"es":"...","zh":"..."}].'
               ].join(" ")
             },
             {

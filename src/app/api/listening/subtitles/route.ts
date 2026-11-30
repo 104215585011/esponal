@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 17:30
+// Timestamp: 2026-11-30 22:24
 import { meteredFetch, withApiUsage } from "@/lib/api-usage";
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
@@ -51,8 +51,11 @@ function parseCuesJson(raw: string, windowStartSec: number, windowSec: number): 
 
   try {
     const arr = JSON.parse(slice) as Array<{
+      startSec?: unknown;
+      endSec?: unknown;
       offsetSec?: unknown;
       start?: unknown;
+      end?: unknown;
       es?: unknown;
       text?: unknown;
       zh?: unknown;
@@ -61,12 +64,27 @@ function parseCuesJson(raw: string, windowStartSec: number, windowSec: number): 
 
     const valid = arr
       .map((item) => {
-        const rel =
-          typeof item.offsetSec === "number" && Number.isFinite(item.offsetSec)
-            ? Math.max(0, item.offsetSec)
-            : typeof item.start === "number" && Number.isFinite(item.start)
-              ? Math.max(0, item.start)
-              : 0;
+        const rawStart =
+          typeof item.startSec === "number" && Number.isFinite(item.startSec)
+            ? item.startSec
+            : typeof item.offsetSec === "number" && Number.isFinite(item.offsetSec)
+              ? item.offsetSec
+              : typeof item.start === "number" && Number.isFinite(item.start)
+                ? item.start
+                : 0;
+        const relStart = Math.max(0, Math.min(rawStart, Math.max(0, windowSec - 0.5)));
+
+        const rawEnd =
+          typeof item.endSec === "number" && Number.isFinite(item.endSec)
+            ? item.endSec
+            : typeof item.end === "number" && Number.isFinite(item.end)
+              ? item.end
+              : null;
+        const relEnd =
+          rawEnd !== null && rawEnd > relStart + 0.3
+            ? Math.min(rawEnd, windowSec)
+            : null;
+
         const text =
           typeof item.es === "string"
             ? item.es.trim()
@@ -74,15 +92,25 @@ function parseCuesJson(raw: string, windowStartSec: number, windowSec: number): 
               ? item.text.trim()
               : "";
         const zh = typeof item.zh === "string" ? item.zh.trim() : "";
-        return { rel: Math.min(rel, Math.max(0, windowSec - 1)), text, zh };
+        return { relStart, relEnd, text, zh };
       })
-      .filter((item) => item.text.length > 0);
+      .filter((item) => item.text.length > 0)
+      .sort((a, b) => a.relStart - b.relStart);
 
     return valid.map((item, idx) => {
-      const nextRel = valid[idx + 1]?.rel ?? windowSec;
+      const nextStart = valid[idx + 1]?.relStart ?? windowSec;
+      const estimatedEnd = Math.min(
+        nextStart,
+        item.relStart + Math.max(1.4, item.text.length / 13)
+      );
+      const boundedEnd =
+        item.relEnd !== null
+          ? Math.min(item.relEnd, nextStart)
+          : estimatedEnd;
+      const dur = Math.max(0.6, boundedEnd - item.relStart);
       return {
-        start: Number((windowStartSec + item.rel).toFixed(1)),
-        dur: Number(Math.max(1.5, nextRel - item.rel).toFixed(1)),
+        start: Number((windowStartSec + item.relStart).toFixed(2)),
+        dur: Number(dur.toFixed(2)),
         text: item.text,
         zh: item.zh
       };
@@ -224,8 +252,8 @@ async function handleRequest(request: Request) {
   const urlHash = createHash("sha1").update(target.toString()).digest("hex").slice(0, 12);
   const cacheKey =
     language === "es"
-      ? `listening:sub:v5:${urlHash}:${windowStartSec}`
-      : `listening:sub:v5:${language}:${urlHash}:${windowStartSec}`;
+      ? `listening:sub:v6:${urlHash}:${windowStartSec}`
+      : `listening:sub:v6:${language}:${urlHash}:${windowStartSec}`;
   const cached = await readJsonCache<PodcastCue[]>(cacheKey);
   if (cached && cached.length > 0) {
     return NextResponse.json({
@@ -367,7 +395,11 @@ async function handleRequest(request: Request) {
         messages: [
           {
             role: "system",
-            content: `Transcribe this ~${actualWindowSec}s ${langDisplayName} podcast excerpt into 4-8 chronological cues paired with natural Simplified Chinese translations. Output ONLY a JSON array: [{"offsetSec":0,"es":"...","zh":"..."}].`
+            content: [
+              `Transcribe this ~${actualWindowSec}s ${langDisplayName} podcast excerpt into 4-8 chronological cues paired with natural Simplified Chinese translations.`,
+              `For each cue, give accurate relative startSec and endSec in seconds within [0, ${actualWindowSec}] matching when the speaker actually starts and finishes speaking that sentence (skip intro music or silence; do NOT set startSec=0 if speech begins later, and leave natural pauses between endSec and the next startSec).`,
+              'Output ONLY a valid JSON array: [{"startSec":1.2,"endSec":5.8,"es":"...","zh":"..."}].'
+            ].join(" ")
           },
           {
             role: "user",

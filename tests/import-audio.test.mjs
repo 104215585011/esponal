@@ -95,3 +95,14 @@ test("Prisma schema, migration, and shared import routes support audio with dual
   assert.match(subRoute, /export async function PUT/);
   assert.match(subRoute, /updateImportedDocumentTranscript/);
 });
+
+test("listening and audio transcription routes request both startSec and endSec intervals", async () => {
+  const listeningRoute = await readFile("src/app/api/listening/subtitles/route.ts", "utf8");
+  const audioSubLib = await readFile("src/lib/import/audio-subtitles.ts", "utf8");
+
+  assert.match(listeningRoute, /startSec/);
+  assert.match(listeningRoute, /endSec/);
+  assert.match(listeningRoute, /listening:sub:v6:/);
+  assert.match(audioSubLib, /startSec/);
+  assert.match(audioSubLib, /endSec/);
+});
