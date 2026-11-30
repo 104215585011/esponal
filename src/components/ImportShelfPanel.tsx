@@ -1,20 +1,23 @@
-// Timestamp: 2026-11-15 15:22
+// Timestamp: 2026-11-30 21:29
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
 import {
   ActivityIndicator,
   Alert,
+  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View
 } from "react-native";
 import { useRouter } from "expo-router";
 
 import { apiFetch } from "@/api/client";
+import { isSupportedAudioAsset, uploadAudioFileToCos } from "@/api/importAudio";
 import { AppIcon } from "@/components/AppIcon";
 import { usePreferences } from "@/hooks/usePreferences";
 import { getPreferences, LEARNING_LANGUAGE_OPTIONS } from "@/lib/preferences";
@@ -27,12 +30,14 @@ export type ImportedDoc = {
   id: string;
   language?: string;
   title: string;
-  kind: "pdf" | "epub";
+  kind: "pdf" | "epub" | "audio";
   status: string;
   failReason?: string | null;
   sizeBytes?: number;
   unitCount: number;
   lastPosition: string;
+  folder?: string | null;
+  durationSec?: number | null;
   updatedAt?: string;
 };
 
@@ -44,6 +49,13 @@ function formatFileSize(bytes?: number) {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+function formatClock(seconds?: number | null) {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 function getLangLabel(code?: string) {
   const found = LEARNING_LANGUAGE_OPTIONS.find((item) => item.value === code);
   return found?.shortLabel ?? "西语";
@@ -51,6 +63,12 @@ function getLangLabel(code?: string) {
 
 function formatProgressLabel(doc: ImportedDoc) {
   const pos = doc.lastPosition || "";
+  if (doc.kind === "audio") {
+    const m = pos.match(/^audio:(\d+(?:\.\d+)?)$/);
+    const heard = m ? formatClock(Number(m[1])) : "";
+    const subTag = doc.unitCount > 0 ? `字幕 ${doc.unitCount} 句` : "待生成字幕";
+    return heard ? `听到 ${heard} · ${subTag}` : `点开精听 · ${subTag}`;
+  }
   if (!pos) return doc.unitCount > 0 ? "尚未开始" : "点开阅读";
   if (doc.kind === "epub") {
     const match = pos.match(/^epub:(\d+)/);
@@ -72,9 +90,8 @@ function formatProgressLabel(doc: ImportedDoc) {
 }
 
 /**
- * 导入书架列表（EPUB / PDF）：
- * 默认展示用户全部已导入书籍并标明语种标签，支持切换「全部语种 / 当前语种」，
- * 并展示上传解析状态、大小、进度与阅读入口。
+ * 导入书架与音频精听列表（EPUB / PDF / 本地教材音频）：
+ * 与 Web 端实时同步，支持批量直传音频到 COS 并按教材/专辑分组展示。
  */
 export function ImportShelfPanel() {
   const router = useRouter();
@@ -84,12 +101,35 @@ export function ImportShelfPanel() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [audioUploadingLabel, setAudioUploadingLabel] = useState("");
+  const [albumModalOpen, setAlbumModalOpen] = useState(false);
+  const [albumDraft, setAlbumDraft] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   const activeLangLabel = useMemo(
     () => getLangLabel(prefs.learningLang),
     [prefs.learningLang]
+  );
+
+  const audioAlbums = useMemo(() => {
+    const audios = docs.filter((d) => d.kind === "audio" && d.status === "ready");
+    const map = new Map<string, ImportedDoc[]>();
+    for (const doc of audios) {
+      const key = doc.folder?.trim() || "单条音频";
+      const list = map.get(key) ?? [];
+      list.push(doc);
+      map.set(key, list);
+    }
+    return Array.from(map.entries()).map(([folderName, items]) => ({
+      folderName,
+      items: [...items].sort((a, b) => a.title.localeCompare(b.title, "zh-CN", { numeric: true }))
+    }));
+  }, [docs]);
+
+  const bookDocs = useMemo(
+    () => docs.filter((d) => d.kind !== "audio"),
+    [docs]
   );
 
   const load = useCallback(async (isRefresh = false, targetScope: ShelfScope = scope) => {
@@ -112,7 +152,7 @@ export function ImportShelfPanel() {
     void load(false, scope);
   }, [load, scope, prefs.learningLang]);
 
-  const handleImport = useCallback(async () => {
+  const handleImportBook = useCallback(async () => {
     if (uploading) return;
     try {
       const picked = await DocumentPicker.getDocumentAsync({
@@ -129,14 +169,14 @@ export function ImportShelfPanel() {
       const isPdf = lowerName.endsWith(".pdf") || rawMime.includes("pdf");
 
       if (!isEpub && !isPdf) {
-        Alert.alert("格式不支持", "目前支持导入 .epub 或 .pdf 格式的学习书籍。");
+        Alert.alert("格式不支持", "目前书籍入口支持 .epub 或 .pdf；音频请点下方「导入音频精听」。");
         return;
       }
 
       if (typeof asset.size === "number" && asset.size > MAX_UPLOAD_BYTES) {
         Alert.alert(
           "文件过大",
-          "手机端直传支持 4MB 以内的 EPUB 或 PDF，更大的书籍可在网页端 www.pcmuz.cn/import 导入。"
+          "手机端书籍支持 4MB 以内的 EPUB 或 PDF，更大的书籍可在网页端 www.pcmuz.cn/import 导入。"
         );
         return;
       }
@@ -193,8 +233,71 @@ export function ImportShelfPanel() {
     }
   }, [uploading, load, scope]);
 
+  const handlePickAndUploadAudio = useCallback(
+    async (folderName: string) => {
+      if (uploading) return;
+      setAlbumModalOpen(false);
+      try {
+        const picked = await DocumentPicker.getDocumentAsync({
+          type: ["audio/*", "*/*"],
+          multiple: true,
+          copyToCacheDirectory: true
+        });
+        if (picked.canceled || !picked.assets?.length) return;
+
+        const audioAssets = picked.assets.filter((a) =>
+          isSupportedAudioAsset(a.name || "", a.mimeType)
+        );
+        if (audioAssets.length === 0) {
+          Alert.alert("格式不支持", "请选择 MP3 / M4A / WAV / OGG / AAC 音频文件。");
+          return;
+        }
+
+        setUploading(true);
+        const language = getPreferences().learningLang;
+        const added: ImportedDoc[] = [];
+        let failed = 0;
+
+        for (let i = 0; i < audioAssets.length; i += 1) {
+          const asset = audioAssets[i];
+          setAudioUploadingLabel(`正在上传音频 ${i + 1}/${audioAssets.length}…`);
+          try {
+            const created = await uploadAudioFileToCos({
+              uri: asset.uri,
+              name: asset.name || `audio-${i + 1}.mp3`,
+              mimeType: asset.mimeType,
+              size: asset.size,
+              folder: folderName.trim() || undefined,
+              language
+            });
+            added.push(created as ImportedDoc);
+          } catch {
+            failed += 1;
+          }
+        }
+
+        if (added.length > 0) {
+          setDocs((prev) => [...added, ...prev]);
+          setAlbumDraft("");
+        }
+        if (failed > 0) {
+          Alert.alert(
+            "部分上传失败",
+            `成功导入 ${added.length} 条音频，${failed} 条失败，请检查网络后重试。`
+          );
+        }
+      } catch (e) {
+        Alert.alert("导入失败", e instanceof Error ? e.message : "请稍后再试");
+      } finally {
+        setUploading(false);
+        setAudioUploadingLabel("");
+      }
+    },
+    [uploading]
+  );
+
   const confirmDelete = useCallback((doc: ImportedDoc) => {
-    Alert.alert("移除书籍", `确定从书架移除《${doc.title}》吗？`, [
+    Alert.alert("移除内容", `确定从导入库移除《${doc.title}》吗？`, [
       { text: "取消", style: "cancel" },
       {
         text: "移除",
@@ -223,12 +326,20 @@ export function ImportShelfPanel() {
     (doc: ImportedDoc) => {
       if (doc.status !== "ready") {
         Alert.alert(
-          "文档未就绪",
-          doc.failReason ||
-            (doc.status === "uploading"
-              ? "该文件之前未上传完成，请删除后重新导入。"
-              : "文档解析失败，请删除后重新上传。")
+          "文件未就绪",
+          doc.failReason || "该文件未上传完成或解析失败，请删除后重新导入。"
         );
+        return;
+      }
+      if (doc.kind === "audio") {
+        router.push({
+          pathname: "/import/audio",
+          params: {
+            id: doc.id,
+            title: doc.title,
+            language: doc.language ?? prefs.learningLang
+          }
+        } as never);
         return;
       }
       router.push({
@@ -246,140 +357,270 @@ export function ImportShelfPanel() {
   );
 
   return (
-    <ScrollView
-      contentContainerStyle={styles.scroll}
-      refreshControl={
-        <RefreshControl
-          colors={[colors.brand500]}
-          onRefresh={() => void load(true, scope)}
-          refreshing={refreshing}
-          tintColor={colors.brand500}
-        />
-      }
-      showsVerticalScrollIndicator={false}
-    >
-      <View style={styles.actionHeader}>
-        <Pressable
-          disabled={uploading}
-          onPress={() => void handleImport()}
-          style={({ pressed }) => [
-            styles.importBtn,
-            uploading && styles.btnDisabled,
-            pressed && styles.cardPressed
-          ]}
-        >
-          {uploading ? (
-            <ActivityIndicator color="#fff" size="small" />
-          ) : (
-            <AppIcon color="#fff" name="shelf" size={16} />
-          )}
-          <Text style={styles.importBtnText}>
-            {uploading
-              ? "正在上传并解析目录…"
-              : `+ 导入书籍到「${activeLangLabel}」书架（EPUB / PDF）`}
-          </Text>
-        </Pressable>
+    <>
+      <ScrollView
+        contentContainerStyle={styles.scroll}
+        refreshControl={
+          <RefreshControl
+            colors={[colors.brand500]}
+            onRefresh={() => void load(true, scope)}
+            refreshing={refreshing}
+            tintColor={colors.brand500}
+          />
+        }
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.actionHeader}>
+          <View style={styles.actionRow}>
+            <Pressable
+              disabled={uploading}
+              onPress={() => setAlbumModalOpen(true)}
+              style={({ pressed }) => [
+                styles.importBtn,
+                styles.importBtnHalf,
+                uploading && styles.btnDisabled,
+                pressed && styles.cardPressed
+              ]}
+            >
+              {audioUploadingLabel ? (
+                <ActivityIndicator color="#fff" size="small" />
+              ) : (
+                <AppIcon color="#fff" name="headphones" size={15} />
+              )}
+              <Text numberOfLines={1} style={styles.importBtnText}>
+                {audioUploadingLabel || "+ 导入音频精听"}
+              </Text>
+            </Pressable>
 
-        <View style={styles.scopeRow}>
-          <Pressable
-            onPress={() => setScope("all")}
-            style={[styles.scopeChip, scope === "all" && styles.scopeChipActive]}
-          >
-            <Text style={[styles.scopeText, scope === "all" && styles.scopeTextActive]}>
-              全部语种书籍
+            <Pressable
+              disabled={uploading}
+              onPress={() => void handleImportBook()}
+              style={({ pressed }) => [
+                styles.importBtnSecondary,
+                styles.importBtnHalf,
+                uploading && styles.btnDisabled,
+                pressed && styles.cardPressed
+              ]}
+            >
+              {uploading && !audioUploadingLabel ? (
+                <ActivityIndicator color={colors.brand700} size="small" />
+              ) : (
+                <AppIcon color={colors.brand700} name="shelf" size={15} />
+              )}
+              <Text numberOfLines={1} style={styles.importBtnSecondaryText}>
+                + 导入书籍
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.scopeRow}>
+            <Pressable
+              onPress={() => setScope("all")}
+              style={[styles.scopeChip, scope === "all" && styles.scopeChipActive]}
+            >
+              <Text style={[styles.scopeText, scope === "all" && styles.scopeTextActive]}>
+                全部语种
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setScope("current")}
+              style={[styles.scopeChip, scope === "current" && styles.scopeChipActive]}
+            >
+              <Text style={[styles.scopeText, scope === "current" && styles.scopeTextActive]}>
+                仅看{activeLangLabel}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {loading ? (
+          <View style={styles.center}>
+            <ActivityIndicator color={colors.brand500} />
+          </View>
+        ) : error ? (
+          <View style={styles.center}>
+            <Text style={styles.errorText}>{error}</Text>
+            <Pressable onPress={() => void load(false, scope)} style={styles.retryBtn}>
+              <Text style={styles.retryText}>重试</Text>
+            </Pressable>
+          </View>
+        ) : docs.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyTitle}>
+              {scope === "current" ? `暂无${activeLangLabel}导入内容` : "导入库还是空的"}
             </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setScope("current")}
-            style={[styles.scopeChip, scope === "current" && styles.scopeChipActive]}
-          >
-            <Text style={[styles.scopeText, scope === "current" && styles.scopeTextActive]}>
-              仅看{activeLangLabel}
+            <Text style={styles.emptyHint}>
+              支持导入本地教材音频（MP3/M4A/WAV，支持多选直传与 AI 双语字幕精听），以及 EPUB/PDF 电子书，Web 与手机端自动同步。
             </Text>
-          </Pressable>
-        </View>
-      </View>
-
-      {loading ? (
-        <View style={styles.center}>
-          <ActivityIndicator color={colors.brand500} />
-        </View>
-      ) : error ? (
-        <View style={styles.center}>
-          <Text style={styles.errorText}>{error}</Text>
-          <Pressable onPress={() => void load(false, scope)} style={styles.retryBtn}>
-            <Text style={styles.retryText}>重试</Text>
-          </Pressable>
-        </View>
-      ) : docs.length === 0 ? (
-        <View style={styles.emptyCard}>
-          <Text style={styles.emptyTitle}>
-            {scope === "current" ? `暂无${activeLangLabel}导入书籍` : "书架还是空的"}
-          </Text>
-          <Text style={styles.emptyHint}>
-            {scope === "current"
-              ? `可点击上方「全部语种书籍」查看其他语言导入，或直接导入一本新的 ${activeLangLabel} EPUB / PDF。`
-              : "支持应用内分页精读、双语对照、整段朗读与点击单词查变位；大于 4MB 的电子书也可从网页端 www.pcmuz.cn/import 上传。"}
-          </Text>
-        </View>
-      ) : (
-        <View style={styles.list}>
-          {docs.map((doc) => {
-            const isEpub = doc.kind === "epub";
-            const isDeleting = deletingId === doc.id;
-            const sizeLabel = formatFileSize(doc.sizeBytes);
-            const ready = doc.status === "ready";
-            return (
-              <Pressable
-                key={doc.id}
-                onPress={() => handleOpenDoc(doc)}
-                style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}
-              >
-                <View style={styles.cardHead}>
-                  <View style={styles.badgesRow}>
-                    <View style={[styles.kindBadge, !isEpub && styles.kindBadgePdf]}>
-                      <Text style={[styles.kindText, !isEpub && styles.kindTextPdf]}>
-                        {doc.kind.toUpperCase()}
-                      </Text>
+          </View>
+        ) : (
+          <View style={styles.sections}>
+            {/* 音频精听（按专辑分组） */}
+            {audioAlbums.length > 0 ? (
+              <View style={styles.sectionBlock}>
+                <Text style={styles.sectionTitle}>音频精听</Text>
+                {audioAlbums.map((album) => (
+                  <View key={album.folderName} style={styles.albumGroup}>
+                    <View style={styles.albumHead}>
+                      <Text style={styles.albumTitle}>{album.folderName}</Text>
+                      <Text style={styles.albumCount}>{album.items.length} 曲</Text>
                     </View>
-                    <View style={styles.langBadge}>
-                      <Text style={styles.langBadgeText}>{getLangLabel(doc.language)}</Text>
+                    <View style={styles.list}>
+                      {album.items.map((doc) => {
+                        const isDeleting = deletingId === doc.id;
+                        const durLabel = formatClock(doc.durationSec);
+                        const sizeLabel = formatFileSize(doc.sizeBytes);
+                        return (
+                          <Pressable
+                            key={doc.id}
+                            onPress={() => handleOpenDoc(doc)}
+                            style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}
+                          >
+                            <View style={styles.cardHead}>
+                              <View style={styles.badgesRow}>
+                                <View style={styles.kindBadge}>
+                                  <Text style={styles.kindText}>音频</Text>
+                                </View>
+                                <View style={styles.langBadge}>
+                                  <Text style={styles.langBadgeText}>{getLangLabel(doc.language)}</Text>
+                                </View>
+                                {durLabel ? <Text style={styles.sizeText}>{durLabel}</Text> : null}
+                                {sizeLabel ? <Text style={styles.sizeText}>{sizeLabel}</Text> : null}
+                              </View>
+                              <View style={styles.headRight}>
+                                <Text style={styles.statusText}>精听</Text>
+                                <Pressable
+                                  disabled={isDeleting}
+                                  hitSlop={10}
+                                  onPress={(e) => {
+                                    e.stopPropagation();
+                                    confirmDelete(doc);
+                                  }}
+                                  style={styles.deleteBtn}
+                                >
+                                  <Text style={styles.deleteText}>
+                                    {isDeleting ? "删除中…" : "移除"}
+                                  </Text>
+                                </Pressable>
+                              </View>
+                            </View>
+                            <Text numberOfLines={2} style={styles.docTitle}>
+                              {doc.title}
+                            </Text>
+                            <View style={styles.cardFoot}>
+                              <Text style={styles.docMeta}>{formatProgressLabel(doc)}</Text>
+                              <AppIcon color={colors.textTertiary} name="chevron" size={14} />
+                            </View>
+                          </Pressable>
+                        );
+                      })}
                     </View>
-                    {sizeLabel ? <Text style={styles.sizeText}>{sizeLabel}</Text> : null}
                   </View>
+                ))}
+              </View>
+            ) : null}
 
-                  <View style={styles.headRight}>
-                    <Text style={[styles.statusText, !ready && styles.statusFail]}>
-                      {ready ? "精读" : doc.status === "uploading" ? "未传完" : "失败"}
-                    </Text>
-                    <Pressable
-                      disabled={isDeleting}
-                      hitSlop={10}
-                      onPress={(e) => {
-                        e.stopPropagation();
-                        confirmDelete(doc);
-                      }}
-                      style={styles.deleteBtn}
-                    >
-                      <Text style={styles.deleteText}>{isDeleting ? "删除中…" : "移除"}</Text>
-                    </Pressable>
-                  </View>
+            {/* 书籍（EPUB / PDF） */}
+            {bookDocs.length > 0 ? (
+              <View style={styles.sectionBlock}>
+                {audioAlbums.length > 0 ? <Text style={styles.sectionTitle}>电子书与 PDF</Text> : null}
+                <View style={styles.list}>
+                  {bookDocs.map((doc) => {
+                    const isEpub = doc.kind === "epub";
+                    const isDeleting = deletingId === doc.id;
+                    const sizeLabel = formatFileSize(doc.sizeBytes);
+                    const ready = doc.status === "ready";
+                    return (
+                      <Pressable
+                        key={doc.id}
+                        onPress={() => handleOpenDoc(doc)}
+                        style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}
+                      >
+                        <View style={styles.cardHead}>
+                          <View style={styles.badgesRow}>
+                            <View style={[styles.kindBadge, !isEpub && styles.kindBadgePdf]}>
+                              <Text style={[styles.kindText, !isEpub && styles.kindTextPdf]}>
+                                {doc.kind.toUpperCase()}
+                              </Text>
+                            </View>
+                            <View style={styles.langBadge}>
+                              <Text style={styles.langBadgeText}>{getLangLabel(doc.language)}</Text>
+                            </View>
+                            {sizeLabel ? <Text style={styles.sizeText}>{sizeLabel}</Text> : null}
+                          </View>
+
+                          <View style={styles.headRight}>
+                            <Text style={[styles.statusText, !ready && styles.statusFail]}>
+                              {ready ? "精读" : doc.status === "uploading" ? "未传完" : "失败"}
+                            </Text>
+                            <Pressable
+                              disabled={isDeleting}
+                              hitSlop={10}
+                              onPress={(e) => {
+                                e.stopPropagation();
+                                confirmDelete(doc);
+                              }}
+                              style={styles.deleteBtn}
+                            >
+                              <Text style={styles.deleteText}>{isDeleting ? "删除中…" : "移除"}</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+
+                        <Text numberOfLines={2} style={styles.docTitle}>
+                          {doc.title}
+                        </Text>
+
+                        <View style={styles.cardFoot}>
+                          <Text style={styles.docMeta}>{formatProgressLabel(doc)}</Text>
+                          <AppIcon color={colors.textTertiary} name="chevron" size={14} />
+                        </View>
+                      </Pressable>
+                    );
+                  })}
                 </View>
+              </View>
+            ) : null}
+          </View>
+        )}
+      </ScrollView>
 
-                <Text numberOfLines={2} style={styles.docTitle}>
-                  {doc.title}
-                </Text>
-
-                <View style={styles.cardFoot}>
-                  <Text style={styles.docMeta}>{formatProgressLabel(doc)}</Text>
-                  <AppIcon color={colors.textTertiary} name="chevron" size={14} />
-                </View>
+      {/* Album Name Prompt before picking audio files */}
+      <Modal
+        animationType="fade"
+        onRequestClose={() => setAlbumModalOpen(false)}
+        transparent
+        visible={albumModalOpen}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>导入音频精听</Text>
+            <Text style={styles.modalHint}>
+              可填写教材 / 专辑名称进行分组（支持一次多选多个 MP3/M4A/WAV 文件直传）。
+            </Text>
+            <TextInput
+              maxLength={80}
+              onChangeText={setAlbumDraft}
+              placeholder="专辑 / 教材名（选填，如 Aula Internacional 1）"
+              placeholderTextColor={colors.textTertiary}
+              style={styles.modalInput}
+              value={albumDraft}
+            />
+            <View style={styles.modalBtns}>
+              <Pressable onPress={() => setAlbumModalOpen(false)} style={styles.modalCancel}>
+                <Text style={styles.modalCancelText}>取消</Text>
               </Pressable>
-            );
-          })}
+              <Pressable
+                onPress={() => void handlePickAndUploadAudio(albumDraft)}
+                style={styles.modalConfirm}
+              >
+                <Text style={styles.modalConfirmText}>选择音频文件</Text>
+              </Pressable>
+            </View>
+          </View>
         </View>
-      )}
-    </ScrollView>
+      </Modal>
+    </>
   );
 }
 
@@ -391,20 +632,33 @@ const styles = StyleSheet.create({
     gap: spacing.md
   },
   actionHeader: { gap: spacing.sm },
+  actionRow: { flexDirection: "row", gap: 10 },
+  importBtnHalf: { flex: 1 },
   importBtn: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 8,
-    height: 46,
+    gap: 6,
+    height: 44,
+    paddingHorizontal: 10,
     borderRadius: radius.md,
     backgroundColor: colors.brand600
   },
-  importBtnText: { fontSize: 13.5, fontWeight: "700", color: "#fff" },
-  scopeRow: {
+  importBtnText: { fontSize: 13, fontWeight: "700", color: "#fff" },
+  importBtnSecondary: {
     flexDirection: "row",
-    gap: 8
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 44,
+    paddingHorizontal: 10,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.brand500,
+    backgroundColor: colors.brand50
   },
+  importBtnSecondaryText: { fontSize: 13, fontWeight: "700", color: colors.brand700 },
+  scopeRow: { flexDirection: "row", gap: 8 },
   scopeChip: {
     paddingHorizontal: 12,
     paddingVertical: 6,
@@ -439,7 +693,19 @@ const styles = StyleSheet.create({
   },
   emptyTitle: { fontSize: 15, fontWeight: "700", color: colors.text },
   emptyHint: { fontSize: 13, lineHeight: 20, color: colors.textSecondary },
-  list: { gap: spacing.md },
+  sections: { gap: spacing.lg },
+  sectionBlock: { gap: spacing.sm },
+  sectionTitle: { fontSize: 14, fontWeight: "700", color: colors.textSecondary, paddingLeft: 2 },
+  albumGroup: { gap: 8 },
+  albumHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 4
+  },
+  albumTitle: { fontSize: 13.5, fontWeight: "700", color: colors.brand700 },
+  albumCount: { fontSize: 11.5, color: colors.textTertiary },
+  list: { gap: spacing.sm },
   card: {
     borderRadius: radius.lg,
     borderWidth: 1,
@@ -484,5 +750,44 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between"
   },
-  docMeta: { fontSize: 12, color: colors.textSecondary }
+  docMeta: { fontSize: 12, color: colors.textSecondary },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.45)",
+    justifyContent: "center",
+    paddingHorizontal: spacing.xl
+  },
+  modalCard: {
+    borderRadius: radius.lg,
+    backgroundColor: colors.bg,
+    padding: spacing.xl,
+    gap: 12
+  },
+  modalTitle: { fontSize: 16, fontWeight: "700", color: colors.text },
+  modalHint: { fontSize: 12.5, lineHeight: 19, color: colors.textSecondary },
+  modalInput: {
+    height: 44,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingHorizontal: 12,
+    fontSize: 14,
+    color: colors.text,
+    backgroundColor: colors.bgSubtle
+  },
+  modalBtns: { flexDirection: "row", justifyContent: "flex-end", gap: 10, marginTop: 4 },
+  modalCancel: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  modalCancelText: { fontSize: 13, fontWeight: "600", color: colors.textSecondary },
+  modalConfirm: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.brand600
+  },
+  modalConfirmText: { fontSize: 13, fontWeight: "700", color: "#fff" }
 });

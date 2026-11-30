@@ -1,0 +1,978 @@
+// Timestamp: 2026-11-30 21:29
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as DocumentPicker from "expo-document-picker";
+import { File } from "expo-file-system";
+import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
+import Slider from "@react-native-community/slider";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import {
+  ActivityIndicator,
+  Alert,
+  FlatList,
+  Modal,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+
+import {
+  fetchAudioDetail,
+  generateAudioSubtitlesWindow,
+  putAudioSubtitles,
+  resolvePlaybackSource,
+  saveAudioProgress,
+  type AudioCue,
+  type AudioSiblingTrack
+} from "@/api/importAudio";
+import { LookupSheet } from "@/components/LookupSheet";
+import {
+  getPreferences,
+  normalizeSupportedLang,
+  type LearningLanguage
+} from "@/lib/preferences";
+import { tokenizeTextChunk } from "@/lib/tokenizeText";
+import { colors, radius, spacing } from "@/theme";
+
+type DisplayMode = "blind" | "target" | "bilingual";
+
+const RATES = [0.75, 0.85, 1.0, 1.25] as const;
+
+function formatClock(sec: number) {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function parseSavedAudioSec(lastPosition?: string): number {
+  const match = /^audio:(\d+(?:\.\d+)?)$/.exec(lastPosition || "");
+  return match ? Math.max(0, Number(match[1])) : 0;
+}
+
+function cleanWordToken(token: string) {
+  return token.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
+}
+
+function findActiveCueIndex(cues: AudioCue[], timeSec: number): number {
+  for (let i = cues.length - 1; i >= 0; i -= 1) {
+    const cue = cues[i];
+    if (timeSec >= cue.start && timeSec <= cue.start + cue.dur + 0.15) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 私有音频精听播放器（Web & Android 实时同步）：
+ * - 原生 expo-audio 流式播放 + 断点续听 + ±5s + 0.75x~1.25x 倍速
+ * - 三态切换：盲听（点击单句偷看） / 仅原文 / 双语
+ * - 单句循环 + AI 增量双语转写 + 导入 .srt/.vtt/原文
+ * - 逐词点击查词并加入生词本
+ */
+export default function ImportedAudioPlayerScreen() {
+  const router = useRouter();
+  const params = useLocalSearchParams<{ id?: string; title?: string; language?: string }>();
+  const id = typeof params.id === "string" ? params.id : "";
+
+  const player = useAudioPlayer(null);
+  const status = useAudioPlayerStatus(player);
+  const listRef = useRef<FlatList<AudioCue>>(null);
+  const resumedRef = useRef(false);
+  const lastSavedSecRef = useRef(0);
+  const abortGenRef = useRef(false);
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [title, setTitle] = useState(typeof params.title === "string" ? params.title : "音频精听");
+  const [folder, setFolder] = useState<string | null>(null);
+  const [language, setLanguage] = useState<LearningLanguage>(
+    normalizeSupportedLang(typeof params.language === "string" ? params.language : undefined) ??
+      getPreferences().learningLang
+  );
+  const [initialDurationSec, setInitialDurationSec] = useState(0);
+  const [savedSec, setSavedSec] = useState(0);
+  const [cues, setCues] = useState<AudioCue[]>([]);
+  const [siblings, setSiblings] = useState<AudioSiblingTrack[]>([]);
+
+  const [rate, setRate] = useState<number>(1.0);
+  const [displayMode, setDisplayMode] = useState<DisplayMode>("bilingual");
+  const [loopActive, setLoopActive] = useState(false);
+  const [loopIndex, setLoopIndex] = useState<number | null>(null);
+  const [peeked, setPeeked] = useState<Record<number, boolean>>({});
+  const [seeking, setSeeking] = useState(false);
+  const [seekPreview, setSeekPreview] = useState(0);
+
+  // AI transcription state
+  const [generating, setGenerating] = useState(false);
+  const [genProgress, setGenProgress] = useState("");
+  const [genError, setGenError] = useState("");
+
+  // Import SRT / plain text modal
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [translateMissing, setTranslateMissing] = useState(true);
+  const [savingImport, setSavingImport] = useState(false);
+
+  // Word lookup sheet
+  const [lookupWord, setLookupWord] = useState<string | null>(null);
+  const [lookupContext, setLookupContext] = useState("");
+
+  const currentTime = seeking ? seekPreview : status.currentTime ?? 0;
+  const duration = (status.duration && status.duration > 0 ? status.duration : initialDurationSec) || 0;
+  const isPlaying = Boolean(status.playing);
+
+  const activeCueIndex = useMemo(
+    () => findActiveCueIndex(cues, currentTime),
+    [cues, currentTime]
+  );
+
+  const currentSiblingIdx = useMemo(
+    () => siblings.findIndex((item) => item.id === id),
+    [siblings, id]
+  );
+  const prevTrack = currentSiblingIdx > 0 ? siblings[currentSiblingIdx - 1] : null;
+  const nextTrack =
+    currentSiblingIdx >= 0 && currentSiblingIdx < siblings.length - 1
+      ? siblings[currentSiblingIdx + 1]
+      : null;
+
+  useEffect(() => {
+    void setAudioModeAsync({
+      playsInSilentMode: true,
+      shouldPlayInBackground: true
+    }).catch(() => undefined);
+  }, []);
+
+  // Load audio metadata, persisted transcript & audio stream source
+  useEffect(() => {
+    if (!id) return;
+    let cancelled = false;
+    resumedRef.current = false;
+    abortGenRef.current = true;
+    setLoading(true);
+    setError("");
+    setLoopActive(false);
+    setLoopIndex(null);
+    setPeeked({});
+
+    void (async () => {
+      try {
+        const detail = await fetchAudioDetail(id);
+        if (cancelled) return;
+        const doc = detail.document;
+        setTitle(doc.title || "音频精听");
+        setFolder(doc.folder ?? null);
+        setLanguage(normalizeSupportedLang(doc.language) ?? getPreferences().learningLang);
+        setInitialDurationSec(doc.durationSec ?? 0);
+        setCues(Array.isArray(doc.transcript) ? doc.transcript : []);
+        setSiblings(detail.siblings ?? []);
+        const saved = parseSavedAudioSec(doc.lastPosition);
+        setSavedSec(saved);
+        lastSavedSecRef.current = saved;
+
+        const source = await resolvePlaybackSource(id, detail.streamUrl);
+        if (cancelled) return;
+        player.replace(source);
+      } catch (e) {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : "加载音频失败");
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      abortGenRef.current = true;
+      try {
+        player.pause();
+      } catch {
+        // ignore unmount pause error
+      }
+    };
+  }, [id, player]);
+
+  // Auto-resume saved position once loaded
+  useEffect(() => {
+    if (resumedRef.current || !status.isLoaded) return;
+    resumedRef.current = true;
+    if (savedSec > 2 && (duration === 0 || savedSec < duration - 2)) {
+      void player.seekTo(savedSec);
+    }
+    if (status.duration && status.duration > 0 && !initialDurationSec) {
+      void saveAudioProgress(id, savedSec, status.duration);
+    }
+  }, [status.isLoaded, status.duration, savedSec, duration, initialDurationSec, id, player]);
+
+  // Apply playback rate
+  useEffect(() => {
+    try {
+      player.setPlaybackRate(rate);
+    } catch {
+      // ignore before loaded
+    }
+  }, [rate, status.isLoaded, player]);
+
+  // Single-sentence loop & periodic progress persistence
+  useEffect(() => {
+    const t = status.currentTime ?? 0;
+    if (loopActive && loopIndex !== null && cues[loopIndex]) {
+      const target = cues[loopIndex];
+      const end = target.start + Math.max(0.6, target.dur);
+      if (t >= end) {
+        void player.seekTo(target.start);
+        return;
+      }
+    }
+    if (isPlaying && Math.abs(Math.floor(t) - lastSavedSecRef.current) >= 6) {
+      lastSavedSecRef.current = Math.floor(t);
+      void saveAudioProgress(id, t, duration > 0 ? duration : undefined).catch(() => undefined);
+    }
+  }, [status.currentTime, isPlaying, loopActive, loopIndex, cues, id, duration, player]);
+
+  // Gently follow active cue
+  useEffect(() => {
+    if (activeCueIndex < 0 || cues.length === 0) return;
+    try {
+      listRef.current?.scrollToIndex({
+        index: activeCueIndex,
+        viewPosition: 0.35,
+        animated: true
+      });
+    } catch {
+      // ignore out-of-range
+    }
+  }, [activeCueIndex, cues.length]);
+
+  const togglePlay = useCallback(() => {
+    if (isPlaying) {
+      player.pause();
+      void saveAudioProgress(id, status.currentTime ?? 0, duration > 0 ? duration : undefined).catch(
+        () => undefined
+      );
+    } else {
+      player.play();
+    }
+  }, [isPlaying, player, id, status.currentTime, duration]);
+
+  const seekTo = useCallback(
+    (sec: number, autoPlay = false) => {
+      const clamped = Math.max(0, duration > 0 ? Math.min(duration, sec) : sec);
+      void player.seekTo(clamped);
+      if (autoPlay && !isPlaying) {
+        player.play();
+      }
+    },
+    [duration, isPlaying, player]
+  );
+
+  const jumpBy = useCallback(
+    (delta: number) => {
+      seekTo((status.currentTime ?? 0) + delta);
+    },
+    [seekTo, status.currentTime]
+  );
+
+  const toggleLoop = useCallback(() => {
+    setLoopActive((prev) => {
+      const next = !prev;
+      if (next) {
+        setLoopIndex(activeCueIndex >= 0 ? activeCueIndex : cues.length > 0 ? 0 : null);
+      } else {
+        setLoopIndex(null);
+      }
+      return next;
+    });
+  }, [activeCueIndex, cues.length]);
+
+  const startAiTranscription = useCallback(async () => {
+    if (generating || !id) return;
+    setGenerating(true);
+    setGenError("");
+    abortGenRef.current = false;
+
+    const totalSec = duration > 0 ? Math.round(duration) : 0;
+    let startSec = 0;
+
+    try {
+      while (!abortGenRef.current) {
+        setGenProgress(
+          totalSec > 0
+            ? `AI 转写中 ${formatClock(startSec)} / ${formatClock(totalSec)}…`
+            : `正在转写第 ${Math.floor(startSec / 30) + 1} 段…`
+        );
+        const res = await generateAudioSubtitlesWindow(id, startSec, totalSec || undefined, false);
+        if (Array.isArray(res.cues)) {
+          setCues(res.cues);
+        }
+        if (res.done || typeof res.nextStartSec !== "number") {
+          break;
+        }
+        startSec = res.nextStartSec;
+        if (startSec > 3600) break;
+      }
+    } catch (e) {
+      setGenError(e instanceof Error ? e.message : "转写中断，已识别部分已保存，可点击继续。");
+    } finally {
+      setGenerating(false);
+      setGenProgress("");
+    }
+  }, [duration, generating, id]);
+
+  const pickLocalSubtitleFile = useCallback(async () => {
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: ["text/*", "*/*"],
+        copyToCacheDirectory: true
+      });
+      if (picked.canceled || !picked.assets?.[0]) return;
+      const text = await new File(picked.assets[0].uri).text();
+      setImportText(text);
+    } catch {
+      Alert.alert("读取失败", "请选择 UTF-8 编码的 .srt / .vtt / .lrc / .txt 文件。");
+    }
+  }, []);
+
+  const handleSaveImport = useCallback(async () => {
+    if (!importText.trim()) {
+      Alert.alert("内容为空", "请粘贴字幕或原文文本。");
+      return;
+    }
+    setSavingImport(true);
+    try {
+      const res = await putAudioSubtitles(id, {
+        rawText: importText,
+        durationSec: duration > 0 ? Math.round(duration) : undefined,
+        translateMissing
+      });
+      setCues(res.cues ?? []);
+      setImportOpen(false);
+      setImportText("");
+    } catch (e) {
+      Alert.alert("导入失败", e instanceof Error ? e.message : "请检查字幕格式后重试");
+    } finally {
+      setSavingImport(false);
+    }
+  }, [duration, id, importText, translateMissing]);
+
+  const openSibling = useCallback(
+    (track: AudioSiblingTrack) => {
+      router.replace({
+        pathname: "/import/audio",
+        params: {
+          id: track.id,
+          title: track.title,
+          language: track.language ?? language
+        }
+      } as never);
+    },
+    [language, router]
+  );
+
+  return (
+    <SafeAreaView edges={["top"]} style={styles.safe}>
+      {/* Top Bar */}
+      <View style={styles.topBar}>
+        <Pressable hitSlop={10} onPress={() => router.back()} style={styles.backBtn}>
+          <Text style={styles.backIcon}>‹</Text>
+        </Pressable>
+        <View style={styles.topCenter}>
+          {folder ? (
+            <Text numberOfLines={1} style={styles.folderTag}>
+              {folder}
+            </Text>
+          ) : null}
+          <Text numberOfLines={1} style={styles.topTitle}>
+            {title}
+          </Text>
+        </View>
+        <Pressable onPress={() => setImportOpen(true)} style={styles.importSubBtn}>
+          <Text style={styles.importSubBtnText}>导入字幕</Text>
+        </Pressable>
+      </View>
+
+      {loading ? (
+        <View style={styles.center}>
+          <ActivityIndicator color={colors.brand500} />
+          <Text style={styles.hint}>正在加载音频与字幕…</Text>
+        </View>
+      ) : error ? (
+        <View style={styles.center}>
+          <Text style={styles.errorText}>{error}</Text>
+        </View>
+      ) : (
+        <>
+          {/* Audio Player Stage */}
+          <View style={styles.stage}>
+            <View style={styles.sliderRow}>
+              <Text style={styles.clock}>{formatClock(currentTime)}</Text>
+              <Slider
+                maximumTrackTintColor={colors.border}
+                maximumValue={duration > 0 ? duration : 1}
+                minimumTrackTintColor={colors.brand500}
+                minimumValue={0}
+                onSlidingComplete={(val) => {
+                  setSeeking(false);
+                  seekTo(val);
+                }}
+                onSlidingStart={() => setSeeking(true)}
+                onValueChange={(val) => setSeekPreview(val)}
+                style={styles.slider}
+                thumbTintColor={colors.brand500}
+                value={Math.min(currentTime, duration > 0 ? duration : 1)}
+              />
+              <Text style={styles.clockRight}>{formatClock(duration)}</Text>
+            </View>
+
+            <View style={styles.transportRow}>
+              <Pressable
+                disabled={!prevTrack}
+                onPress={() => prevTrack && openSibling(prevTrack)}
+                style={[styles.smallCtrl, !prevTrack && styles.ctrlDisabled]}
+              >
+                <Text style={styles.smallCtrlText}>上一曲</Text>
+              </Pressable>
+
+              <Pressable onPress={() => jumpBy(-5)} style={styles.stepBtn}>
+                <Text style={styles.stepText}>-5s</Text>
+              </Pressable>
+
+              <Pressable onPress={togglePlay} style={styles.playBtn}>
+                <Text style={styles.playIcon}>{isPlaying ? "⏸" : "▶"}</Text>
+              </Pressable>
+
+              <Pressable onPress={() => jumpBy(5)} style={styles.stepBtn}>
+                <Text style={styles.stepText}>+5s</Text>
+              </Pressable>
+
+              <Pressable
+                disabled={!nextTrack}
+                onPress={() => nextTrack && openSibling(nextTrack)}
+                style={[styles.smallCtrl, !nextTrack && styles.ctrlDisabled]}
+              >
+                <Text style={styles.smallCtrlText}>下一曲</Text>
+              </Pressable>
+            </View>
+
+            {/* Intensive Controls: 盲听三态 / 单句循环 / 倍速 */}
+            <View style={styles.chipRow}>
+              {(
+                [
+                  { key: "blind", label: "盲听" },
+                  { key: "target", label: "仅原文" },
+                  { key: "bilingual", label: "双语" }
+                ] as const
+              ).map((item) => (
+                <Pressable
+                  key={item.key}
+                  onPress={() => {
+                    setDisplayMode(item.key);
+                    if (item.key !== "blind") setPeeked({});
+                  }}
+                  style={[styles.chip, displayMode === item.key && styles.chipOn]}
+                >
+                  <Text style={[styles.chipText, displayMode === item.key && styles.chipTextOn]}>
+                    {item.label}
+                  </Text>
+                </Pressable>
+              ))}
+
+              <Pressable
+                onPress={toggleLoop}
+                style={[styles.chip, loopActive && styles.chipOn]}
+              >
+                <Text style={[styles.chipText, loopActive && styles.chipTextOn]}>
+                  {loopActive ? "循环中" : "单句循环"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  const idx = RATES.indexOf(rate as (typeof RATES)[number]);
+                  setRate(RATES[(idx + 1) % RATES.length]);
+                }}
+                style={[styles.chip, rate !== 1 && styles.chipOn]}
+              >
+                <Text style={[styles.chipText, rate !== 1 && styles.chipTextOn]}>
+                  {rate}x
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {generating ? (
+            <View style={styles.genBanner}>
+              <ActivityIndicator color={colors.brand600} size="small" />
+              <Text style={styles.genBannerText}>{genProgress || "AI 双语转写中…"}</Text>
+              <Pressable onPress={() => { abortGenRef.current = true; }}>
+                <Text style={styles.genStopText}>暂停</Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {genError ? <Text style={styles.genError}>{genError}</Text> : null}
+
+          {/* Transcript List */}
+          {cues.length === 0 ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.emptyTitle}>还没有字幕文稿</Text>
+              <Text style={styles.emptyHint}>
+                用 AI 自动生成双语字幕（只识别一次、云端永久保存），或直接导入 .srt / .vtt / 原文文本。
+              </Text>
+              <View style={styles.emptyActions}>
+                <Pressable
+                  disabled={generating}
+                  onPress={() => void startAiTranscription()}
+                  style={[styles.primaryAction, generating && styles.ctrlDisabled]}
+                >
+                  <Text style={styles.primaryActionText}>AI 生成双语字幕</Text>
+                </Pressable>
+                <Pressable onPress={() => setImportOpen(true)} style={styles.secondaryAction}>
+                  <Text style={styles.secondaryActionText}>导入 .srt / 原文</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : (
+            <FlatList
+              ref={listRef}
+              contentContainerStyle={styles.listContent}
+              data={cues}
+              keyExtractor={(item, idx) => `${idx}-${item.start}`}
+              ListHeaderComponent={
+                <View style={styles.listHead}>
+                  <Text style={styles.listHeadText}>共 {cues.length} 句 · 点时间跳转，点词查释义</Text>
+                  <Pressable disabled={generating} onPress={() => void startAiTranscription()}>
+                    <Text style={styles.continueGenText}>补全剩余片段</Text>
+                  </Pressable>
+                </View>
+              }
+              onScrollToIndexFailed={(info) => {
+                listRef.current?.scrollToOffset({
+                  offset: Math.max(0, info.averageItemLength * info.index),
+                  animated: true
+                });
+              }}
+              renderItem={({ item, index }) => {
+                const isActive = index === activeCueIndex;
+                const isLooped = loopActive && index === loopIndex;
+                const isMasked = displayMode === "blind" && !peeked[index];
+                const tokens = tokenizeTextChunk(item.text, language);
+
+                return (
+                  <View style={[styles.cueCard, isActive && styles.cueCardActive]}>
+                    <View style={styles.cueHead}>
+                      <Pressable
+                        onPress={() => {
+                          if (loopActive) setLoopIndex(index);
+                          seekTo(item.start, true);
+                        }}
+                        style={[styles.timePill, isActive && styles.timePillActive]}
+                      >
+                        <Text style={[styles.timePillText, isActive && styles.timePillTextActive]}>
+                          {formatClock(item.start)}
+                        </Text>
+                      </Pressable>
+
+                      <View style={styles.cueActions}>
+                        {displayMode === "blind" && peeked[index] ? (
+                          <Pressable
+                            onPress={() => setPeeked((prev) => ({ ...prev, [index]: false }))}
+                            style={styles.cueSmallBtn}
+                          >
+                            <Text style={styles.cueSmallBtnText}>遮罩</Text>
+                          </Pressable>
+                        ) : null}
+                        <Pressable
+                          onPress={() => {
+                            if (isLooped) {
+                              setLoopActive(false);
+                              setLoopIndex(null);
+                            } else {
+                              setLoopActive(true);
+                              setLoopIndex(index);
+                              seekTo(item.start, true);
+                            }
+                          }}
+                          style={[styles.cueSmallBtn, isLooped && styles.cueSmallBtnActive]}
+                        >
+                          <Text
+                            style={[styles.cueSmallBtnText, isLooped && styles.cueSmallBtnTextActive]}
+                          >
+                            {isLooped ? "循环中" : "循环"}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {isMasked ? (
+                      <Pressable
+                        onPress={() => setPeeked((prev) => ({ ...prev, [index]: true }))}
+                        style={styles.blindMask}
+                      >
+                        <Text style={styles.blindMaskText}>盲听中 · 点击偷看本句原文</Text>
+                      </Pressable>
+                    ) : (
+                      <>
+                        <View style={styles.wordsWrap}>
+                          {tokens.map((tok, tIdx) => {
+                            if (!tok.clean) {
+                              return (
+                                <Text key={tIdx} style={styles.wordSpace}>
+                                  {tok.raw}
+                                </Text>
+                              );
+                            }
+                            return (
+                              <Pressable
+                                key={tIdx}
+                                onPress={() => {
+                                  player.pause();
+                                  setLookupContext(item.text);
+                                  setLookupWord(tok.clean!);
+                                }}
+                              >
+                                <Text style={[styles.wordText, isActive && styles.wordTextActive]}>
+                                  {tok.raw}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                        {displayMode === "bilingual" && item.zh ? (
+                          <Text style={styles.zhText}>{item.zh}</Text>
+                        ) : null}
+                      </>
+                    )}
+                  </View>
+                );
+              }}
+              showsVerticalScrollIndicator={false}
+            />
+          )}
+        </>
+      )}
+
+      {/* Word Lookup Sheet */}
+      <LookupSheet
+        context={lookupContext}
+        language={language}
+        onClose={() => setLookupWord(null)}
+        sourceType="import"
+        sourceUrl={`import://${id}`}
+        word={lookupWord}
+      />
+
+      {/* Import Subtitles Modal */}
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setImportOpen(false)}
+        transparent
+        visible={importOpen}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalSheet}>
+            <Text style={styles.modalTitle}>导入字幕或原文</Text>
+            <Text style={styles.modalHint}>
+              支持 .srt / .vtt / .lrc 文件或直接粘贴教材原文，自动同步到网页端。
+            </Text>
+
+            <Pressable onPress={() => void pickLocalSubtitleFile()} style={styles.pickFileBtn}>
+              <Text style={styles.pickFileBtnText}>从手机选择 .srt / .vtt / .txt 文件</Text>
+            </Pressable>
+
+            <TextInput
+              multiline
+              onChangeText={setImportText}
+              placeholder="在此粘贴 SRT/VTT/LRC 或每行一句的原文…"
+              placeholderTextColor={colors.textTertiary}
+              style={styles.modalInput}
+              textAlignVertical="top"
+              value={importText}
+            />
+
+            <Pressable
+              onPress={() => setTranslateMissing((prev) => !prev)}
+              style={styles.toggleRow}
+            >
+              <View style={[styles.checkbox, translateMissing && styles.checkboxOn]}>
+                {translateMissing ? <Text style={styles.checkMark}>✓</Text> : null}
+              </View>
+              <Text style={styles.toggleLabel}>自动补全缺失中文翻译（最多 40 句）</Text>
+            </Pressable>
+
+            <View style={styles.modalBtns}>
+              <Pressable onPress={() => setImportOpen(false)} style={styles.modalCancel}>
+                <Text style={styles.modalCancelText}>取消</Text>
+              </Pressable>
+              <Pressable
+                disabled={savingImport}
+                onPress={() => void handleSaveImport()}
+                style={[styles.modalSave, savingImport && styles.ctrlDisabled]}
+              >
+                <Text style={styles.modalSaveText}>{savingImport ? "保存中…" : "保存字幕"}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1, backgroundColor: colors.bgSubtle },
+  topBar: {
+    minHeight: 52,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: colors.bg,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle
+  },
+  backBtn: { width: 32, alignItems: "center" },
+  backIcon: { fontSize: 28, color: colors.text, lineHeight: 30 },
+  topCenter: { flex: 1, minWidth: 0 },
+  folderTag: { fontSize: 11, fontWeight: "700", color: colors.brand600 },
+  topTitle: { fontSize: 15, fontWeight: "700", color: colors.text },
+  importSubBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.brand50
+  },
+  importSubBtnText: { fontSize: 11.5, fontWeight: "700", color: colors.brand700 },
+  center: { flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 24 },
+  hint: { fontSize: 13, color: colors.textTertiary },
+  errorText: { fontSize: 14, color: colors.danger, textAlign: "center" },
+  stage: {
+    backgroundColor: colors.bg,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle
+  },
+  sliderRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  slider: { flex: 1, height: 32 },
+  clock: { width: 38, fontSize: 11, fontWeight: "700", color: colors.brand700 },
+  clockRight: {
+    width: 38,
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.textTertiary,
+    textAlign: "right"
+  },
+  transportRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 4
+  },
+  smallCtrl: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  smallCtrlText: { fontSize: 11.5, fontWeight: "600", color: colors.textSecondary },
+  ctrlDisabled: { opacity: 0.4 },
+  stepBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  stepText: { fontSize: 12.5, fontWeight: "700", color: colors.text },
+  playBtn: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.brand500,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  playIcon: { fontSize: 18, color: "#fff" },
+  chipRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 12
+  },
+  chip: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  chipOn: { backgroundColor: colors.brand50 },
+  chipText: { fontSize: 11.5, fontWeight: "700", color: colors.textTertiary },
+  chipTextOn: { color: colors.brand700 },
+  genBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 10,
+    backgroundColor: colors.brand50
+  },
+  genBannerText: { flex: 1, fontSize: 12.5, fontWeight: "600", color: colors.brand700 },
+  genStopText: { fontSize: 12, fontWeight: "700", color: colors.textSecondary },
+  genError: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: 8,
+    fontSize: 12,
+    color: colors.danger
+  },
+  emptyBox: {
+    margin: spacing.lg,
+    padding: spacing.xl,
+    borderRadius: radius.lg,
+    backgroundColor: colors.bg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: "center",
+    gap: 10
+  },
+  emptyTitle: { fontSize: 16, fontWeight: "700", color: colors.text },
+  emptyHint: { fontSize: 13, lineHeight: 20, color: colors.textSecondary, textAlign: "center" },
+  emptyActions: { flexDirection: "row", gap: 10, marginTop: 6 },
+  primaryAction: {
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderRadius: radius.pill,
+    backgroundColor: colors.brand500
+  },
+  primaryActionText: { fontSize: 13, fontWeight: "700", color: "#fff" },
+  secondaryAction: {
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.bg
+  },
+  secondaryActionText: { fontSize: 13, fontWeight: "600", color: colors.text },
+  listContent: { padding: spacing.md, paddingBottom: 48, gap: 10 },
+  listHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 4,
+    marginBottom: 4
+  },
+  listHeadText: { fontSize: 11.5, color: colors.textTertiary },
+  continueGenText: { fontSize: 11.5, fontWeight: "700", color: colors.brand600 },
+  cueCard: {
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    backgroundColor: colors.bg,
+    padding: spacing.md,
+    gap: 8
+  },
+  cueCardActive: {
+    borderColor: colors.brand500,
+    backgroundColor: colors.brand50
+  },
+  cueHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  timePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  timePillActive: { backgroundColor: colors.brand500 },
+  timePillText: { fontSize: 11, fontWeight: "700", color: colors.textSecondary },
+  timePillTextActive: { color: "#fff" },
+  cueActions: { flexDirection: "row", gap: 6 },
+  cueSmallBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  cueSmallBtnActive: { backgroundColor: colors.brand600 },
+  cueSmallBtnText: { fontSize: 10.5, fontWeight: "600", color: colors.textSecondary },
+  cueSmallBtnTextActive: { color: "#fff" },
+  blindMask: {
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceMuted,
+    paddingHorizontal: 12,
+    paddingVertical: 12
+  },
+  blindMaskText: { fontSize: 13, color: colors.textTertiary },
+  wordsWrap: { flexDirection: "row", flexWrap: "wrap", alignItems: "baseline" },
+  wordText: { fontSize: 16, lineHeight: 25, fontWeight: "500", color: colors.text },
+  wordTextActive: { color: colors.brand700, fontWeight: "600" },
+  wordSpace: { fontSize: 16, lineHeight: 25 },
+  zhText: { fontSize: 13.5, lineHeight: 20, color: colors.textSecondary },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.45)",
+    justifyContent: "flex-end"
+  },
+  modalSheet: {
+    backgroundColor: colors.bg,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    padding: spacing.xl,
+    gap: 12
+  },
+  modalTitle: { fontSize: 16, fontWeight: "700", color: colors.text },
+  modalHint: { fontSize: 12.5, lineHeight: 18, color: colors.textSecondary },
+  pickFileBtn: {
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    borderRadius: radius.md,
+    backgroundColor: colors.brand50,
+    alignItems: "center"
+  },
+  pickFileBtnText: { fontSize: 13, fontWeight: "700", color: colors.brand700 },
+  modalInput: {
+    height: 150,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: 12,
+    fontSize: 13.5,
+    color: colors.text,
+    backgroundColor: colors.bgSubtle
+  },
+  toggleRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  checkbox: {
+    width: 18,
+    height: 18,
+    borderRadius: 4,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  checkboxOn: { backgroundColor: colors.brand500, borderColor: colors.brand500 },
+  checkMark: { color: "#fff", fontSize: 12, fontWeight: "700" },
+  toggleLabel: { fontSize: 12.5, color: colors.textSecondary },
+  modalBtns: { flexDirection: "row", justifyContent: "flex-end", gap: 10, marginTop: 4 },
+  modalCancel: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceMuted
+  },
+  modalCancelText: { fontSize: 13, fontWeight: "600", color: colors.textSecondary },
+  modalSave: {
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.brand500
+  },
+  modalSaveText: { fontSize: 13, fontWeight: "700", color: "#fff" }
+});

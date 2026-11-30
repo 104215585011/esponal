@@ -202,7 +202,20 @@ export default function ListeningListScreen() {
         <Pressable hitSlop={12} onPress={() => router.back()} style={styles.backButton}>
           <Text style={styles.back}>←</Text>
         </Pressable>
-        <Text style={styles.headerTitle}>{langLabel}听力精听</Text>
+        <Text style={[styles.headerTitle, { flex: 1 }]}>{langLabel}听力精听</Text>
+        <Pressable
+          onPress={() => router.push("/imports" as never)}
+          style={{
+            paddingHorizontal: 11,
+            paddingVertical: 6,
+            borderRadius: radius.pill,
+            backgroundColor: colors.brand50
+          }}
+        >
+          <Text style={{ fontSize: 12, fontWeight: "700", color: colors.brand700 }}>
+            我的音频
+          </Text>
+        </Pressable>
       </View>
 
       {learningLang === "es" ? (

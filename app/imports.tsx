@@ -16,7 +16,7 @@ export default function ImportsScreen() {
         <Pressable hitSlop={10} onPress={() => router.back()} style={styles.backBtn}>
           <Text style={styles.backIcon}>‹</Text>
         </Pressable>
-        <Text style={styles.topTitle}>我的书架</Text>
+        <Text style={styles.topTitle}>我的导入库</Text>
         <View style={styles.backBtn} />
       </View>
 
