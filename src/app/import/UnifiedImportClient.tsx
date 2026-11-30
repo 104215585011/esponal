@@ -1,14 +1,16 @@
-// Timestamp: 2026-11-30 21:25
+// Timestamp: 2026-11-30 23:13
 "use client";
 
 import { useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   CirclePlay as Youtube,
   FileText,
   Headphones,
   Loader2,
-  UploadCloud
+  UploadCloud,
+  X
 } from "lucide-react";
 import { uploadImportedDocument } from "@/lib/import/upload-client";
 
@@ -20,12 +22,30 @@ type UrlImportResponse = {
 type Status = {
   tone: "neutral" | "error";
   message: string;
+  showLibraryLink?: boolean;
 } | null;
+
+function formatAudioUploadErrorHint(reason: string): string {
+  if (reason === "unauthorized") {
+    return "请先登录后再上传音频。";
+  }
+  if (reason === "upload_aborted") {
+    return "已取消剩余上传。";
+  }
+  if (reason.includes("over_4mb") || reason === "proxy_file_too_large") {
+    return `单条文件超过 4MB 且云存储直传受阻（${reason}），可压缩到 4MB 以内或检查 COS CORS 配置。`;
+  }
+  if (reason === "proxy_upload_timeout" || reason === "request_timeout") {
+    return "单条上传超时（跨国网络较慢），建议分批每次选 10–20 条音频重试。";
+  }
+  return `原因：${reason || "请确认格式为 MP3/M4A/WAV/OGG 且 ≤100MB"}`;
+}
 
 export function UnifiedImportClient() {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioInputRef = useRef<HTMLInputElement>(null);
+  const audioAbortRef = useRef<AbortController | null>(null);
   const [url, setUrl] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [audioFolder, setAudioFolder] = useState("");
@@ -34,6 +54,7 @@ export function UnifiedImportClient() {
   const [audioSubmitting, setAudioSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [audioBatchLabel, setAudioBatchLabel] = useState("");
+  const [audioStageLabel, setAudioStageLabel] = useState("");
   const [status, setStatus] = useState<Status>(null);
 
   async function submitUrl() {
@@ -90,42 +111,113 @@ export function UnifiedImportClient() {
   async function submitAudioFiles(files: File[]) {
     if (files.length === 0) return;
 
+    const controller = new AbortController();
+    audioAbortRef.current = controller;
     setAudioSubmitting(true);
     setUploadProgress(0);
+    setAudioStageLabel("");
     setStatus(null);
+
     let lastDocId: string | null = null;
     let succeeded = 0;
+    let completed = 0;
+    let cosUnavailable = false;
     const failedNames: string[] = [];
     let firstErrorReason = "";
+    const fileProgress = new Map<number, number>();
+
+    const updateBatchProgress = () => {
+      if (files.length === 1) {
+        setUploadProgress(fileProgress.get(0) ?? 0);
+        return;
+      }
+      let partial = 0;
+      fileProgress.forEach((pct) => {
+        partial += pct / 100;
+      });
+      const overall = Math.min(100, Math.round(((completed + partial) / files.length) * 100));
+      setUploadProgress(overall);
+    };
+
+    const uploadOne = async (index: number) => {
+      if (controller.signal.aborted) return;
+      const file = files[index];
+      fileProgress.set(index, 0);
+      setAudioBatchLabel(
+        `正在上传 ${Math.min(completed + 1, files.length)} / ${files.length}${failedNames.length > 0 ? `（失败 ${failedNames.length}）` : ""} · ${file.name}`
+      );
+      try {
+        const doc = (await uploadImportedDocument({
+          file,
+          folder: audioFolder.trim() || undefined,
+          preferProxy: cosUnavailable,
+          signal: controller.signal,
+          onCosFailed: () => {
+            cosUnavailable = true;
+          },
+          onStage: (stage) => {
+            setAudioStageLabel(stage);
+          },
+          onProgress: (pct) => {
+            fileProgress.set(index, pct);
+            updateBatchProgress();
+          },
+        })) as { id?: string } | null;
+        succeeded += 1;
+        if (doc?.id) lastDocId = doc.id;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "unknown_error";
+        if (reason === "upload_aborted") {
+          return;
+        }
+        failedNames.push(file.name);
+        if (!firstErrorReason) {
+          firstErrorReason = reason;
+        }
+        if (reason === "unauthorized") {
+          controller.abort();
+        }
+      } finally {
+        fileProgress.delete(index);
+        if (!controller.signal.aborted) {
+          completed += 1;
+          updateBatchProgress();
+        }
+      }
+    };
 
     try {
-      for (let i = 0; i < files.length; i += 1) {
-        const file = files[i];
-        setAudioBatchLabel(`正在上传 ${i + 1} / ${files.length} · ${file.name}`);
-        setUploadProgress(0);
-        try {
-          const doc = (await uploadImportedDocument({
-            file,
-            folder: audioFolder.trim() || undefined,
-            onProgress: setUploadProgress,
-          })) as { id?: string } | null;
-          succeeded += 1;
-          if (doc?.id) lastDocId = doc.id;
-        } catch (err) {
-          failedNames.push(file.name);
-          if (!firstErrorReason) {
-            firstErrorReason = err instanceof Error ? err.message : "unknown_error";
+      // 先上传第 1 条探测直传/降级通道，避免批量并发重复撞 COS 超时
+      await uploadOne(0);
+
+      if (!controller.signal.aborted && files.length > 1) {
+        let nextIndex = 1;
+        const concurrency = Math.min(3, files.length - 1);
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (!controller.signal.aborted) {
+            const current = nextIndex;
+            nextIndex += 1;
+            if (current >= files.length) break;
+            await uploadOne(current);
           }
-        }
+        });
+        await Promise.all(workers);
+      }
+
+      if (controller.signal.aborted && firstErrorReason !== "unauthorized") {
+        setStatus({
+          tone: "neutral",
+          message:
+            succeeded > 0
+              ? `已取消剩余上传：此前已成功导入 ${succeeded} 条音频${failedNames.length > 0 ? `，${failedNames.length} 条失败` : ""}。`
+              : "已取消上传。",
+          showLibraryLink: succeeded > 0,
+        });
+        return;
       }
 
       if (failedNames.length > 0 && succeeded === 0) {
-        const hint =
-          firstErrorReason === "unauthorized"
-            ? "请先登录后再上传音频。"
-            : firstErrorReason.includes("over_4mb") || firstErrorReason === "proxy_file_too_large"
-              ? `单条文件超过 4MB 且 COS 直传被拦截（${firstErrorReason}），可先在 4MB 以内测试或检查 COS CORS 配置。`
-              : `原因：${firstErrorReason || "请确认格式为 MP3/M4A/WAV/OGG 且 ≤100MB"}`;
+        const hint = formatAudioUploadErrorHint(firstErrorReason);
         setStatus({
           tone: "error",
           message: `音频上传失败（${failedNames.slice(0, 2).join("、")}），${hint}`,
@@ -134,10 +226,13 @@ export function UnifiedImportClient() {
       }
 
       if (failedNames.length > 0) {
+        const hint = formatAudioUploadErrorHint(firstErrorReason);
         setStatus({
           tone: "neutral",
-          message: `已成功导入 ${succeeded} 条音频，${failedNames.length} 条失败。正在跳转导入库…`,
+          message: `已成功导入 ${succeeded} 条音频，${failedNames.length} 条失败（首条：${failedNames[0]}，${hint}）。`,
+          showLibraryLink: true,
         });
+        return;
       }
 
       if (files.length === 1 && lastDocId && failedNames.length === 0) {
@@ -146,8 +241,10 @@ export function UnifiedImportClient() {
         router.push("/import/library");
       }
     } finally {
+      audioAbortRef.current = null;
       setAudioSubmitting(false);
       setAudioBatchLabel("");
+      setAudioStageLabel("");
       if (audioInputRef.current) {
         audioInputRef.current.value = "";
       }
@@ -269,10 +366,28 @@ export function UnifiedImportClient() {
 
         {audioSubmitting ? (
           <div className="mt-3">
-            <p className="truncate text-xs font-medium text-brand-700">{audioBatchLabel}</p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="min-w-0 flex-1 truncate text-xs font-medium text-brand-700">
+                {audioBatchLabel}
+                {audioStageLabel ? ` · ${audioStageLabel}` : ""}
+              </p>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="text-[11px] font-semibold tabular-nums text-brand-700">
+                  {uploadProgress}%
+                </span>
+                <button
+                  className="inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-50"
+                  onClick={() => audioAbortRef.current?.abort()}
+                  type="button"
+                >
+                  <X className="h-3 w-3" aria-hidden />
+                  取消
+                </button>
+              </div>
+            </div>
             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white">
               <div
-                className="h-full rounded-full bg-brand-500 transition-all"
+                className="h-full rounded-full bg-brand-500 transition-all duration-200"
                 style={{ width: `${uploadProgress}%` }}
               />
             </div>
@@ -297,9 +412,17 @@ export function UnifiedImportClient() {
       </div>
 
       {status ? (
-        <p className={`mt-4 rounded-2xl px-4 py-3 text-sm font-medium ${status.tone === "error" ? "bg-red-50 text-red-600" : "bg-zinc-50 text-zinc-600"}`}>
-          {status.message}
-        </p>
+        <div className={`mt-4 rounded-2xl px-4 py-3 text-sm font-medium ${status.tone === "error" ? "bg-red-50 text-red-600" : "bg-zinc-50 text-zinc-600"}`}>
+          <p>{status.message}</p>
+          {status.showLibraryLink ? (
+            <Link
+              className="mt-2 inline-flex items-center rounded-full bg-brand-500 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-600"
+              href="/import/library"
+            >
+              前往导入库查看已导入音频
+            </Link>
+          ) : null}
+        </div>
       ) : null}
 
       <div className="mt-5">
