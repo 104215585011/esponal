@@ -1,8 +1,9 @@
-// Timestamp: 2026-11-30 21:25
+// Timestamp: 2026-11-30 23:33
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ChevronLeft,
   ChevronRight,
@@ -103,6 +104,7 @@ export function AudioIntensivePlayer({
   initialTranscript,
   siblings
 }: AudioIntensivePlayerProps) {
+  const router = useRouter();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const cueRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const resumedRef = useRef(false);
@@ -341,6 +343,7 @@ export function AudioIntensivePlayer({
 
       const totalSec = duration > 0 ? Math.round(duration) : 0;
       let startSec = 0;
+      let totalCharged = 0;
 
       try {
         while (!abortGenRef.current) {
@@ -363,15 +366,23 @@ export function AudioIntensivePlayer({
             cues?: AudioTranscriptCue[];
             nextStartSec?: number | null;
             done?: boolean;
-            error?: string;
+            chargedCredits?: number;
+            error?: string | { code?: string; message?: string };
           };
           if (!res.ok) {
-            setGenError(
-              data.error === "subtitle_ai_unconfigured"
-                ? "服务端未配置 DashScope 密钥，暂无法自动转写。"
-                : "转写中断，已识别的部分已自动保存，你可以点击继续。"
-            );
+            const errCode = typeof data.error === "string" ? data.error : data.error?.code;
+            const errMsg = typeof data.error === "object" ? data.error?.message : undefined;
+            if (res.status === 402 || errCode === "INSUFFICIENT_CREDITS") {
+              setGenError(errMsg || "配额不足，已识别的部分已自动保存，请充值或等待下月刷新。");
+            } else if (errCode === "subtitle_ai_unconfigured") {
+              setGenError("服务端未配置 DashScope 密钥，暂无法自动转写。");
+            } else {
+              setGenError(errMsg || "转写中断，已识别的部分已自动保存，你可以点击继续。");
+            }
             break;
+          }
+          if (typeof data.chargedCredits === "number" && data.chargedCredits > 0) {
+            totalCharged += data.chargedCredits;
           }
           if (Array.isArray(data.cues)) {
             setCues(data.cues);
@@ -387,9 +398,12 @@ export function AudioIntensivePlayer({
       } finally {
         setGenerating(false);
         setGenProgressText("");
+        if (totalCharged > 0) {
+          router.refresh();
+        }
       }
     },
-    [documentId, duration, generating]
+    [documentId, duration, generating, router]
   );
 
   const handleImportSubtitles = async () => {
@@ -735,7 +749,7 @@ export function AudioIntensivePlayer({
               </div>
               <h2 className="mt-4 text-base font-bold text-zinc-900">还没有字幕文稿</h2>
               <p className="mx-auto mt-1.5 max-w-md text-sm leading-6 text-zinc-500">
-                可以用 AI 自动生成西中双语时间轴（只识别一次，永久保存、Web 和手机同步秒开），或者直接导入现成的 .srt / .vtt / 原文文本。
+                可以用 AI 自动生成西中双语时间轴（按时长计费 0.5 配额/分钟，生成后永久保存、Web 和手机同步秒开不重复扣费），或者免费导入现成的 .srt / .vtt / 原文文本。
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                 <button

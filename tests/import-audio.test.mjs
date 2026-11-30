@@ -106,3 +106,26 @@ test("listening and audio transcription routes request both startSec and endSec 
   assert.match(audioSubLib, /startSec/);
   assert.match(audioSubLib, /endSec/);
 });
+
+test("audio AI subtitles bill credits by duration (0.5/min) and import library collapses large albums", async () => {
+  const { calculateAudioSubtitleCostMinor } = await import("../src/lib/credits/config.ts");
+  assert.equal(calculateAudioSubtitleCostMinor(18), 25);
+  assert.equal(calculateAudioSubtitleCostMinor(30), 25);
+  assert.equal(calculateAudioSubtitleCostMinor(58), 50);
+  assert.equal(calculateAudioSubtitleCostMinor(104), 100);
+
+  const labels = await readFile("src/lib/credits/labels.ts", "utf8");
+  const importSubRoute = await readFile("src/app/api/import/[id]/subtitles/route.ts", "utf8");
+  const listeningSubRoute = await readFile("src/app/api/listening/subtitles/route.ts", "utf8");
+  const libraryPage = await readFile("src/app/import/library/page.tsx", "utf8");
+  const albumShelf = await readFile("src/app/import/library/AudioAlbumShelf.tsx", "utf8");
+
+  assert.match(labels, /audio_subtitle:\s*"音频 AI 字幕"/);
+  assert.match(importSubRoute, /requireCredits/);
+  assert.match(importSubRoute, /spendCredits/);
+  assert.match(listeningSubRoute, /requireCredits/);
+  assert.match(listeningSubRoute, /spendCredits/);
+  assert.match(libraryPage, /AudioAlbumShelf/);
+  assert.match(albumShelf, /COLLAPSE_THRESHOLD/);
+  assert.match(albumShelf, /aria-expanded/);
+});

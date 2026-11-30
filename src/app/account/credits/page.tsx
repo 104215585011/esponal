@@ -55,6 +55,11 @@ const COST_ITEMS = [
     unit: "每次",
     value: toDisplay(ACTION_COST_MINOR.video_unlock_short),
   },
+  {
+    label: "音频 AI 字幕",
+    unit: "每分钟",
+    value: toDisplay(ACTION_COST_MINOR.audio_subtitle_per_min),
+  },
 ] as const;
 
 const FREE_ITEMS = [

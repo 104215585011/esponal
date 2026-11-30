@@ -1,11 +1,12 @@
-// Timestamp: 2026-11-30 21:25
+// Timestamp: 2026-11-30 23:34
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { ArrowLeft, FileText, FolderOpen, Headphones } from "lucide-react";
+import { ArrowLeft, FileText, Headphones } from "lucide-react";
 import { getServerSession } from "next-auth";
 import { SiteHeader } from "@/app/components/web/SiteHeader";
 import { getAuthOptions } from "@/lib/auth";
 import { listImportedDocumentsForUser } from "@/lib/import/service";
+import { AudioAlbumShelf, type AudioAlbumGroup } from "./AudioAlbumShelf";
 import { ImportDeleteButton } from "./ImportDeleteButton";
 
 export const dynamic = "force-dynamic";
@@ -31,19 +32,12 @@ function formatSize(sizeBytes: number) {
   return `${(sizeBytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function formatClock(seconds?: number | null) {
-  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return "";
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
-
 function parseAudioPosSec(lastPosition: string): number {
   const m = /^audio:(\d+(?:\.\d+)?)$/.exec(lastPosition || "");
   return m ? Math.floor(Number(m[1])) : 0;
 }
 
-function groupAudioByFolder(audios: ImportedDocument[]) {
+function groupAudioByFolder(audios: ImportedDocument[]): AudioAlbumGroup[] {
   const map = new Map<string, ImportedDocument[]>();
   for (const doc of audios) {
     const key = doc.folder?.trim() || "单条音频";
@@ -53,7 +47,17 @@ function groupAudioByFolder(audios: ImportedDocument[]) {
   }
   return Array.from(map.entries()).map(([folderName, items]) => ({
     folderName,
-    items: [...items].sort((a, b) => a.title.localeCompare(b.title, "zh-CN", { numeric: true })),
+    items: [...items]
+      .sort((a, b) => a.title.localeCompare(b.title, "zh-CN", { numeric: true }))
+      .map((doc) => ({
+        id: doc.id,
+        title: doc.title,
+        sizeBytes: doc.sizeBytes,
+        durationSec: doc.durationSec,
+        unitCount: doc.unitCount,
+        lastPosition: doc.lastPosition,
+        updatedAtIso: doc.updatedAt.toISOString(),
+      })),
   }));
 }
 
@@ -155,69 +159,7 @@ export default async function ImportLibraryPage() {
                   </span>
                 </div>
 
-                <div className="space-y-5">
-                  {audioAlbums.map((album) => (
-                    <div
-                      className="rounded-2xl border border-zinc-200 bg-white/80 p-4 shadow-card md:p-5"
-                      key={album.folderName}
-                    >
-                      <div className="mb-3 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <FolderOpen className="h-4 w-4 text-brand-600" aria-hidden />
-                          <h3 className="text-sm font-bold text-zinc-900">{album.folderName}</h3>
-                        </div>
-                        <span className="text-xs font-medium text-zinc-400">{album.items.length} 曲</span>
-                      </div>
-
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-                        {album.items.map((document) => {
-                          const posSec = parseAudioPosSec(document.lastPosition);
-                          const durLabel = formatClock(document.durationSec);
-                          return (
-                            <article className="relative" key={document.id}>
-                              <Link
-                                className="flex min-h-[136px] flex-col gap-2.5 overflow-hidden rounded-2xl border border-zinc-200 bg-white p-4 pr-14 transition-all hover:border-brand-300 active:scale-[0.98] md:hover:-translate-y-[1px] md:hover:shadow-elevated"
-                                href={`/import/${document.id}`}
-                              >
-                                <h4 className="font-display text-base font-bold text-zinc-900 line-clamp-2">
-                                  {document.title}
-                                </h4>
-                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-zinc-500">
-                                  <span className="rounded-full bg-brand-50 px-2 py-0.5 text-[10px] font-semibold text-brand-700">
-                                    {formatKind(document.kind)}
-                                  </span>
-                                  {durLabel ? <span>{durLabel}</span> : null}
-                                  <span>{formatSize(document.sizeBytes)}</span>
-                                  {document.unitCount > 0 ? (
-                                    <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] text-zinc-600">
-                                      字幕 {document.unitCount} 句
-                                    </span>
-                                  ) : (
-                                    <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] text-zinc-400">
-                                      待生成字幕
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="text-xs text-zinc-400">
-                                  {posSec > 0 ? `上次听到 ${formatClock(posSec)}` : "点击开始精听"}
-                                </p>
-                                <div className="mt-auto h-1 overflow-hidden rounded-full bg-zinc-100">
-                                  <div
-                                    className="h-full rounded-full bg-brand-500"
-                                    style={{ width: progressWidth(document) }}
-                                  />
-                                </div>
-                              </Link>
-                              <div className="absolute right-3 top-3">
-                                <ImportDeleteButton documentId={document.id} title={document.title} />
-                              </div>
-                            </article>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <AudioAlbumShelf albums={audioAlbums} />
               </section>
             ) : null}
 

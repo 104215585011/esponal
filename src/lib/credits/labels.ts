@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-11-30 23:31
 type CreditReason = "grant" | "refill" | "spend" | "adjustment";
 
 const SPEND_LABELS: Record<string, string> = {
@@ -8,6 +8,7 @@ const SPEND_LABELS: Record<string, string> = {
   phrase: "短语提取",
   ocr: "扫描件文字识别",
   subtitle: "视频字幕解锁",
+  audio_subtitle: "音频 AI 字幕",
 };
 
 export function getCreditTransactionLabel(reason: CreditReason, refType?: string | null) {

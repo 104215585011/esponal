@@ -1,4 +1,4 @@
-// Timestamp: 2026-06-08 16:16
+// Timestamp: 2026-11-30 23:31
 export type Plan =
   | "free"
   | "premium_m"
@@ -48,4 +48,13 @@ export const ACTION_COST_MINOR = {
   video_unlock_short: toMinor(0.5),
   video_unlock_mid: toMinor(0.5),
   video_unlock_long: toMinor(0.5),
+  // 音频 AI 字幕:按时长计费 0.5/分钟（即每 30 秒切片 0.25，与视频字幕 0.5 对齐）
+  audio_subtitle_per_30s: toMinor(0.25),
+  audio_subtitle_per_min: toMinor(0.5),
 };
+
+export function calculateAudioSubtitleCostMinor(durationSec: number): number {
+  const safeSec = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 30;
+  const units = Math.max(1, Math.ceil(safeSec / 30));
+  return units * ACTION_COST_MINOR.audio_subtitle_per_30s;
+}

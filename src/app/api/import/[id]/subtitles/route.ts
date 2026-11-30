@@ -1,10 +1,13 @@
-// Timestamp: 2026-11-30 21:21
+// Timestamp: 2026-11-30 23:32
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { getAuthedUserId } from "@/lib/api-auth";
 import { withApiUsage } from "@/lib/api-usage";
 import { getAuthOptions } from "@/lib/auth";
+import { calculateAudioSubtitleCostMinor, toDisplay } from "@/lib/credits/config";
+import { requireCredits } from "@/lib/credits/runtime";
+import { spendCredits } from "@/lib/credits/service";
 import {
   AUDIO_DEFAULT_SLICE_BYTES,
   AUDIO_MAX_SLICE_BYTES,
@@ -179,6 +182,25 @@ export async function POST(
     });
   }
 
+  const sliceCostMinor = calculateAudioSubtitleCostMinor(sliceResult.actualWindowSec);
+  const creditGuard = await requireCredits(userId, sliceCostMinor);
+  if (!creditGuard.ok) {
+    const code = creditGuard.code;
+    const status = code === "UNAUTHORIZED" ? 401 : 402;
+    return NextResponse.json(
+      {
+        error: {
+          code,
+          message:
+            code === "UNAUTHORIZED"
+              ? "请先登录后再生成字幕"
+              : "配额不足，请先充值或等待下月刷新"
+        }
+      },
+      { status }
+    );
+  }
+
   const aiResult = await withApiUsage(userId, () =>
     transcribeAudioSliceWithDashScope({
       audioSlice: sliceResult.slice,
@@ -209,6 +231,28 @@ export async function POST(
     durationSec: durationSec > 0 ? durationSec : undefined
   });
 
+  let chargedCredits = 0;
+  let balanceDisplay: number | undefined;
+  if (aiResult.cues.length > 0 && sliceCostMinor > 0) {
+    const spendResult = await spendCredits(
+      userId,
+      sliceCostMinor,
+      "audio_subtitle",
+      `${document.id}:${windowStartSec}-${windowEndSec}`
+    );
+    if (spendResult.ok) {
+      chargedCredits = toDisplay(sliceCostMinor);
+      balanceDisplay = toDisplay(spendResult.balanceMinor);
+    } else {
+      console.warn("[import/subtitles] credit spend skipped after transcription", {
+        userId,
+        documentId: document.id,
+        sliceCostMinor,
+        balanceMinor: spendResult.balanceMinor
+      });
+    }
+  }
+
   const done =
     sliceResult.isWholeFile ||
     (durationSec > 0 ? windowEndSec >= durationSec - 1 : aiResult.cues.length === 0);
@@ -219,7 +263,9 @@ export async function POST(
     windowEndSec,
     nextStartSec: done ? null : windowStartSec + AUDIO_SLICE_WINDOW_SEC,
     done,
-    cached: false
+    cached: false,
+    chargedCredits,
+    ...(balanceDisplay !== undefined ? { balanceDisplay } : {})
   });
 }
 

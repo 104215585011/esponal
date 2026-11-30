@@ -1,8 +1,11 @@
-// Timestamp: 2026-11-30 22:24
+// Timestamp: 2026-11-30 23:32
 import { meteredFetch, withApiUsage } from "@/lib/api-usage";
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getOptionalUserId } from "@/lib/api-auth";
+import { calculateAudioSubtitleCostMinor, toDisplay } from "@/lib/credits/config";
+import { requireCredits } from "@/lib/credits/runtime";
+import { spendCredits } from "@/lib/credits/service";
 import { normalizeLanguage } from "@/lib/languages";
 import { isAllowedPodcastAudioUrl, type PodcastCue } from "@/lib/listening-audio";
 import {
@@ -207,10 +210,10 @@ async function detectAudioMeta(
  */
 export async function POST(request: Request) {
   const userId = await getOptionalUserId(request);
-  return withApiUsage(userId, () => handleRequest(request));
+  return withApiUsage(userId, () => handleRequest(request, userId));
 }
 
-async function handleRequest(request: Request) {
+async function handleRequest(request: Request, userId: string | null) {
 
   let body: {
     audioUrl?: unknown;
@@ -367,6 +370,27 @@ async function handleRequest(request: Request) {
   }
 
   const actualWindowSec = Math.max(15, Math.min(40, Math.round(mp3Buf.length / effectiveBps)));
+  const sliceCostMinor = userId ? calculateAudioSubtitleCostMinor(actualWindowSec) : 0;
+
+  if (userId && sliceCostMinor > 0) {
+    const creditGuard = await requireCredits(userId, sliceCostMinor);
+    if (!creditGuard.ok) {
+      const code = creditGuard.code;
+      const status = code === "UNAUTHORIZED" ? 401 : 402;
+      return NextResponse.json(
+        {
+          error: {
+            code,
+            message:
+              code === "UNAUTHORIZED"
+                ? "请先登录后再生成字幕"
+                : "配额不足，请先充值或等待下月刷新"
+          }
+        },
+        { status }
+      );
+    }
+  }
 
   const langDisplayName =
     language === "de"
@@ -444,8 +468,22 @@ async function handleRequest(request: Request) {
   }
 
   const cues = parseCuesJson(txt, windowStartSec, actualWindowSec);
+  let chargedCredits = 0;
+  let balanceDisplay: number | undefined;
   if (cues.length > 0) {
     await writeJsonCache(cacheKey, cues, 7 * 24 * 3600);
+    if (userId && sliceCostMinor > 0) {
+      const spendResult = await spendCredits(
+        userId,
+        sliceCostMinor,
+        "audio_subtitle",
+        `podcast:${urlHash}:${windowStartSec}`
+      );
+      if (spendResult.ok) {
+        chargedCredits = toDisplay(sliceCostMinor);
+        balanceDisplay = toDisplay(spendResult.balanceMinor);
+      }
+    }
   }
 
   return NextResponse.json({
@@ -455,6 +493,8 @@ async function handleRequest(request: Request) {
     windowStartSec,
     windowEndSec: windowStartSec + actualWindowSec,
     source: "ai-asr",
-    cached: false
+    cached: false,
+    chargedCredits,
+    ...(balanceDisplay !== undefined ? { balanceDisplay } : {})
   });
 }
