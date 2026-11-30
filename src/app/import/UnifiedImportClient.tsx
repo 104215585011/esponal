@@ -96,6 +96,7 @@ export function UnifiedImportClient() {
     let lastDocId: string | null = null;
     let succeeded = 0;
     const failedNames: string[] = [];
+    let firstErrorReason = "";
 
     try {
       for (let i = 0; i < files.length; i += 1) {
@@ -110,15 +111,24 @@ export function UnifiedImportClient() {
           })) as { id?: string } | null;
           succeeded += 1;
           if (doc?.id) lastDocId = doc.id;
-        } catch {
+        } catch (err) {
           failedNames.push(file.name);
+          if (!firstErrorReason) {
+            firstErrorReason = err instanceof Error ? err.message : "unknown_error";
+          }
         }
       }
 
       if (failedNames.length > 0 && succeeded === 0) {
+        const hint =
+          firstErrorReason === "unauthorized"
+            ? "请先登录后再上传音频。"
+            : firstErrorReason.includes("over_4mb") || firstErrorReason === "proxy_file_too_large"
+              ? `单条文件超过 4MB 且 COS 直传被拦截（${firstErrorReason}），可先在 4MB 以内测试或检查 COS CORS 配置。`
+              : `原因：${firstErrorReason || "请确认格式为 MP3/M4A/WAV/OGG 且 ≤100MB"}`;
         setStatus({
           tone: "error",
-          message: `音频上传失败（${failedNames.slice(0, 2).join("、")}），请确认格式为 MP3/M4A/WAV/OGG 且 ≤100MB。`,
+          message: `音频上传失败（${failedNames.slice(0, 2).join("、")}），${hint}`,
         });
         return;
       }

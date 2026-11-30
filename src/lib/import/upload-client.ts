@@ -149,9 +149,11 @@ async function uploadViaProxy(
     method: "POST",
     body: formData,
   });
-  const payload = (await response.json()) as DocumentResponse;
+  const payload = (await response.json().catch(() => ({}))) as DocumentResponse;
   if (!response.ok || !payload.document) {
-    throw new Error(payload.error ?? "proxy_upload_failed");
+    if (response.status === 401) throw new Error("unauthorized");
+    if (response.status === 413) throw new Error("proxy_file_too_large");
+    throw new Error(payload.error ?? `proxy_upload_failed:${response.status}`);
   }
   options.onProgress?.(100);
   return payload.document;
@@ -175,7 +177,9 @@ export async function uploadImportedDocument({
       ? await probeAudioDurationInBrowser(file)
       : durationSec;
 
+  const canFallbackToProxy = file.size <= PROXY_UPLOAD_MAX_FILE_BYTES;
   const contentType = inferUploadContentType(file, kind);
+
   const presignResponse = await fetch("/api/import/presign", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -186,15 +190,14 @@ export async function uploadImportedDocument({
       contentType,
     }),
   });
-  const presignPayload = (await presignResponse.json()) as PresignResponse;
-  if (!presignResponse.ok || !presignPayload.uploadUrl || !presignPayload.ossKey) {
-    throw new Error(presignPayload.error ?? "presign_failed");
+  const presignPayload = (await presignResponse.json().catch(() => ({}))) as Partial<PresignResponse>;
+
+  if (presignResponse.status === 401) {
+    throw new Error("unauthorized");
   }
 
-  try {
-    await putFileWithProgress(presignPayload.uploadUrl, file, presignPayload.contentType || contentType, onProgress);
-  } catch (error) {
-    if (error instanceof CosUploadError && error.status === 451 && file.size <= PROXY_UPLOAD_MAX_FILE_BYTES) {
+  if (!presignResponse.ok || !presignPayload.uploadUrl || !presignPayload.ossKey) {
+    if (presignResponse.status >= 500 && canFallbackToProxy) {
       return uploadViaProxy(file, {
         title,
         folder,
@@ -202,6 +205,27 @@ export async function uploadImportedDocument({
         language,
         onProgress,
       });
+    }
+    throw new Error(presignPayload.error ?? `presign_failed:${presignResponse.status}`);
+  }
+
+  try {
+    await putFileWithProgress(presignPayload.uploadUrl, file, presignPayload.contentType || contentType, onProgress);
+  } catch (error) {
+    if (
+      error instanceof CosUploadError &&
+      (error.status === 451 || error.status === 0 || error.status === 403 || error.status >= 500)
+    ) {
+      if (canFallbackToProxy) {
+        return uploadViaProxy(file, {
+          title,
+          folder,
+          durationSec: resolvedDurationSec,
+          language,
+          onProgress,
+        });
+      }
+      throw new Error(`cos_upload_failed:${error.status}:over_4mb`);
     }
     throw error;
   }
@@ -220,9 +244,9 @@ export async function uploadImportedDocument({
       language,
     }),
   });
-  const documentPayload = (await documentResponse.json()) as DocumentResponse;
+  const documentPayload = (await documentResponse.json().catch(() => ({}))) as DocumentResponse;
   if (!documentResponse.ok || !documentPayload.document) {
-    throw new Error(documentPayload.error ?? "document_create_failed");
+    throw new Error(documentPayload.error ?? `document_create_failed:${documentResponse.status}`);
   }
 
   return documentPayload.document;

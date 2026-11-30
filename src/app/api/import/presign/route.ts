@@ -72,10 +72,16 @@ export async function POST(request: Request) {
       ? inferAudioMimeType(filename, rawContentType)
       : rawContentType || CONTENT_TYPES[kind];
 
-  const uploadUrl = await presignPut({
-    key: ossKey,
-    contentType,
-  });
+  let uploadUrl: string;
+  try {
+    uploadUrl = await presignPut({
+      key: ossKey,
+      contentType,
+    });
+  } catch (error) {
+    console.warn("[import/presign] presignPut failed:", error);
+    return NextResponse.json({ error: "cos_not_configured" }, { status: 503 });
+  }
 
   return NextResponse.json({ uploadUrl, ossKey, contentType, maxFileBytes: MAX_FILE_BYTES });
 }
