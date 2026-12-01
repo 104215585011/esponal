@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 21:29
+// Timestamp: 2026-12-01 08:38
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
@@ -12,6 +12,7 @@ import {
   Modal,
   Pressable,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View
@@ -28,9 +29,11 @@ import {
   type AudioSiblingTrack
 } from "@/api/importAudio";
 import { LookupSheet } from "@/components/LookupSheet";
+import { usePreferences } from "@/hooks/usePreferences";
 import {
   getPreferences,
   normalizeSupportedLang,
+  updatePreferences,
   type LearningLanguage
 } from "@/lib/preferences";
 import { findActiveCueIndex } from "@/lib/subtitleTiming";
@@ -66,16 +69,27 @@ function cleanWordToken(token: string) {
  */
 export default function ImportedAudioPlayerScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ id?: string; title?: string; language?: string }>();
+  const prefs = usePreferences();
+  const params = useLocalSearchParams<{
+    id?: string;
+    title?: string;
+    language?: string;
+    autoPlay?: string;
+  }>();
   const id = typeof params.id === "string" ? params.id : "";
+  const shouldAutoPlay = params.autoPlay === "1";
 
   const player = useAudioPlayer(null);
   const status = useAudioPlayerStatus(player);
   const listRef = useRef<FlatList<AudioCue>>(null);
   const resumedRef = useRef(false);
+  const hasPlayedRef = useRef(false);
+  const didAutoAdvanceRef = useRef(false);
+  const autoGenTriggeredForIdRef = useRef<string | null>(null);
   const lastSavedSecRef = useRef(0);
   const abortGenRef = useRef(false);
 
+  const [sourceReadyId, setSourceReadyId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [title, setTitle] = useState(typeof params.title === "string" ? params.title : "音频精听");
@@ -144,9 +158,14 @@ export default function ImportedAudioPlayerScreen() {
     if (!id) return;
     let cancelled = false;
     resumedRef.current = false;
+    hasPlayedRef.current = false;
+    didAutoAdvanceRef.current = false;
+    autoGenTriggeredForIdRef.current = null;
     abortGenRef.current = true;
+    setSourceReadyId(null);
     setLoading(true);
     setError("");
+    setGenError("");
     setLoopActive(false);
     setLoopIndex(null);
     setPeeked({});
@@ -169,6 +188,7 @@ export default function ImportedAudioPlayerScreen() {
         const source = await resolvePlaybackSource(id, detail.streamUrl);
         if (cancelled) return;
         player.replace(source);
+        setSourceReadyId(id);
       } catch (e) {
         if (!cancelled) {
           setError(e instanceof Error ? e.message : "加载音频失败");
@@ -189,17 +209,34 @@ export default function ImportedAudioPlayerScreen() {
     };
   }, [id, player]);
 
-  // Auto-resume saved position once loaded
+  // Auto-resume saved position (and auto-play when advancing from previous track) once loaded
   useEffect(() => {
-    if (resumedRef.current || !status.isLoaded) return;
+    if (sourceReadyId !== id || resumedRef.current || !status.isLoaded) return;
     resumedRef.current = true;
-    if (savedSec > 2 && (duration === 0 || savedSec < duration - 2)) {
+    const effectiveDur = status.duration && status.duration > 0 ? status.duration : initialDurationSec;
+    if (savedSec > 2 && (effectiveDur === 0 || savedSec < effectiveDur - 2)) {
       void player.seekTo(savedSec);
+    } else if (shouldAutoPlay) {
+      void player.seekTo(0);
+    }
+    if (shouldAutoPlay) {
+      try {
+        player.play();
+      } catch {
+        // ignore auto-play error
+      }
     }
     if (status.duration && status.duration > 0 && !initialDurationSec) {
       void saveAudioProgress(id, savedSec, status.duration);
     }
-  }, [status.isLoaded, status.duration, savedSec, duration, initialDurationSec, id, player]);
+  }, [sourceReadyId, id, status.isLoaded, status.duration, savedSec, initialDurationSec, shouldAutoPlay, player]);
+
+  // Track whether current audio has actually played (guards against stale status on track switch)
+  useEffect(() => {
+    if (sourceReadyId === id && status.playing && (status.currentTime ?? 0) > 0.25) {
+      hasPlayedRef.current = true;
+    }
+  }, [sourceReadyId, id, status.playing, status.currentTime]);
 
   // Apply playback rate
   useEffect(() => {
@@ -212,6 +249,7 @@ export default function ImportedAudioPlayerScreen() {
 
   // Single-sentence loop & periodic progress persistence
   useEffect(() => {
+    if (sourceReadyId !== id) return;
     const t = status.currentTime ?? 0;
     if (loopActive && loopIndex !== null && cues[loopIndex]) {
       const target = cues[loopIndex];
@@ -225,7 +263,7 @@ export default function ImportedAudioPlayerScreen() {
       lastSavedSecRef.current = Math.floor(t);
       void saveAudioProgress(id, t, duration > 0 ? duration : undefined).catch(() => undefined);
     }
-  }, [status.currentTime, isPlaying, loopActive, loopIndex, cues, id, duration, player]);
+  }, [sourceReadyId, status.currentTime, isPlaying, loopActive, loopIndex, cues, id, duration, player]);
 
   // Gently follow active cue
   useEffect(() => {
@@ -248,6 +286,9 @@ export default function ImportedAudioPlayerScreen() {
         () => undefined
       );
     } else {
+      if (duration > 0 && (status.currentTime ?? 0) >= duration - 0.5) {
+        void player.seekTo(0);
+      }
       player.play();
     }
   }, [isPlaying, player, id, status.currentTime, duration]);
@@ -363,18 +404,80 @@ export default function ImportedAudioPlayerScreen() {
   }, [duration, id, importText, translateMissing]);
 
   const openSibling = useCallback(
-    (track: AudioSiblingTrack) => {
+    (track: AudioSiblingTrack, autoPlay = false) => {
       router.replace({
         pathname: "/import/audio",
         params: {
           id: track.id,
           title: track.title,
-          language: track.language ?? language
+          language: track.language ?? language,
+          ...(autoPlay ? { autoPlay: "1" } : {})
         }
       } as never);
     },
     [language, router]
   );
+
+  // Auto-advance to next track in the same album when current track finishes
+  useEffect(() => {
+    if (
+      sourceReadyId !== id ||
+      didAutoAdvanceRef.current ||
+      !hasPlayedRef.current ||
+      loopActive ||
+      !prefs.autoPlayNextAudio ||
+      !nextTrack
+    ) {
+      return;
+    }
+    const reachedEnd =
+      Boolean(status.didJustFinish) ||
+      (duration > 1 && !status.playing && (status.currentTime ?? 0) >= duration - 0.35);
+    if (!reachedEnd) return;
+
+    didAutoAdvanceRef.current = true;
+    void saveAudioProgress(id, duration > 0 ? duration : status.currentTime ?? 0, duration > 0 ? duration : undefined).catch(
+      () => undefined
+    );
+    openSibling(nextTrack, true);
+  }, [
+    sourceReadyId,
+    id,
+    loopActive,
+    prefs.autoPlayNextAudio,
+    nextTrack,
+    status.didJustFinish,
+    status.playing,
+    status.currentTime,
+    duration,
+    openSibling
+  ]);
+
+  // Auto-generate AI subtitles when entering a new track with no transcript (if preference enabled)
+  useEffect(() => {
+    if (
+      loading ||
+      error ||
+      sourceReadyId !== id ||
+      !prefs.autoGenerateAudioSubtitles ||
+      cues.length > 0 ||
+      generating ||
+      autoGenTriggeredForIdRef.current === id
+    ) {
+      return;
+    }
+    autoGenTriggeredForIdRef.current = id;
+    void startAiTranscription(false);
+  }, [
+    loading,
+    error,
+    sourceReadyId,
+    id,
+    prefs.autoGenerateAudioSubtitles,
+    cues.length,
+    generating,
+    startAiTranscription
+  ]);
 
   return (
     <SafeAreaView edges={["top"]} style={styles.safe}>
@@ -434,7 +537,7 @@ export default function ImportedAudioPlayerScreen() {
             <View style={styles.transportRow}>
               <Pressable
                 disabled={!prevTrack}
-                onPress={() => prevTrack && openSibling(prevTrack)}
+                onPress={() => prevTrack && openSibling(prevTrack, isPlaying)}
                 style={[styles.smallCtrl, !prevTrack && styles.ctrlDisabled]}
               >
                 <Text style={styles.smallCtrlText}>上一曲</Text>
@@ -454,7 +557,7 @@ export default function ImportedAudioPlayerScreen() {
 
               <Pressable
                 disabled={!nextTrack}
-                onPress={() => nextTrack && openSibling(nextTrack)}
+                onPress={() => nextTrack && openSibling(nextTrack, isPlaying)}
                 style={[styles.smallCtrl, !nextTrack && styles.ctrlDisabled]}
               >
                 <Text style={styles.smallCtrlText}>下一曲</Text>
@@ -527,6 +630,28 @@ export default function ImportedAudioPlayerScreen() {
               >
                 <Text style={styles.chipText}>+0.5s</Text>
               </Pressable>
+
+              <Pressable
+                onPress={() => void updatePreferences({ autoPlayNextAudio: !prefs.autoPlayNextAudio })}
+                style={[styles.chip, prefs.autoPlayNextAudio && styles.chipOn]}
+              >
+                <Text style={[styles.chipText, prefs.autoPlayNextAudio && styles.chipTextOn]}>
+                  {prefs.autoPlayNextAudio ? "连播开" : "连播关"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() =>
+                  void updatePreferences({
+                    autoGenerateAudioSubtitles: !prefs.autoGenerateAudioSubtitles
+                  })
+                }
+                style={[styles.chip, prefs.autoGenerateAudioSubtitles && styles.chipOn]}
+              >
+                <Text style={[styles.chipText, prefs.autoGenerateAudioSubtitles && styles.chipTextOn]}>
+                  {prefs.autoGenerateAudioSubtitles ? "自动字幕开" : "自动字幕关"}
+                </Text>
+              </Pressable>
             </View>
           </View>
 
@@ -555,11 +680,28 @@ export default function ImportedAudioPlayerScreen() {
                   onPress={() => void startAiTranscription(false)}
                   style={[styles.primaryAction, generating && styles.ctrlDisabled]}
                 >
-                  <Text style={styles.primaryActionText}>AI 生成双语字幕</Text>
+                  <Text style={styles.primaryActionText}>
+                    {generating ? "正在生成字幕…" : "AI 生成双语字幕"}
+                  </Text>
                 </Pressable>
                 <Pressable onPress={() => setImportOpen(true)} style={styles.secondaryAction}>
                   <Text style={styles.secondaryActionText}>导入 .srt / 原文</Text>
                 </Pressable>
+              </View>
+
+              <View style={styles.autoGenRow}>
+                <View style={styles.autoGenTextWrap}>
+                  <Text style={styles.autoGenLabel}>以后进入新音频默认自动生成</Text>
+                  <Text style={styles.autoGenHint}>开启后切到无字幕曲目会自动开始 AI 识别</Text>
+                </View>
+                <Switch
+                  onValueChange={(value) =>
+                    void updatePreferences({ autoGenerateAudioSubtitles: value })
+                  }
+                  thumbColor="#fff"
+                  trackColor={{ false: colors.border, true: colors.brand500 }}
+                  value={prefs.autoGenerateAudioSubtitles}
+                />
               </View>
             </View>
           ) : (
@@ -891,6 +1033,20 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg
   },
   secondaryActionText: { fontSize: 13, fontWeight: "600", color: colors.text },
+  autoGenRow: {
+    marginTop: 10,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+    width: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12
+  },
+  autoGenTextWrap: { flex: 1, gap: 2 },
+  autoGenLabel: { fontSize: 13, fontWeight: "700", color: colors.text },
+  autoGenHint: { fontSize: 11.5, color: colors.textTertiary },
   listContent: { padding: spacing.md, paddingBottom: 48, gap: 10 },
   listHead: {
     flexDirection: "row",

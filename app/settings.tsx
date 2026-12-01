@@ -286,7 +286,7 @@ export default function SettingsScreen() {
               </Pressable>
             </View>
 
-            <Text style={styles.sectionTitle}>朗读行为</Text>
+            <Text style={styles.sectionTitle}>朗读与精听行为</Text>
             <View style={styles.card}>
               <RowSwitch
                 hint="阅读页一段读完自动播下一段"
@@ -300,6 +300,20 @@ export default function SettingsScreen() {
                 label="复习时自动发音"
                 onChange={(value) => void updatePreferences({ autoSpeakReview: value })}
                 value={prefs.autoSpeakReview}
+              />
+              <View style={styles.divider} />
+              <RowSwitch
+                hint="教材音频播完当前曲目后自动切到同专辑下一曲并继续播放"
+                label="音频自动连播下一曲"
+                onChange={(value) => void updatePreferences({ autoPlayNextAudio: value })}
+                value={prefs.autoPlayNextAudio}
+              />
+              <View style={styles.divider} />
+              <RowSwitch
+                hint="打开尚无字幕的新音频时自动用 AI 生成双语字幕（0.5 配额/分钟，已生成的永久保存不重复扣费）"
+                label="新音频默认自动生成字幕"
+                onChange={(value) => void updatePreferences({ autoGenerateAudioSubtitles: value })}
+                value={prefs.autoGenerateAudioSubtitles}
               />
             </View>
           </>

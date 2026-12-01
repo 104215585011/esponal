@@ -49,6 +49,10 @@ export type Preferences = {
   autoSpeakReview: boolean;
   /** 视频播放倍速:精听的人习惯长期用 0.75,不该每次进页面都回到 1x */
   videoRate: number;
+  /** 私有音频精听播完当前曲目后自动连播同专辑下一曲 */
+  autoPlayNextAudio: boolean;
+  /** 进入尚无字幕的私有音频时自动调用 AI 生成双语字幕 */
+  autoGenerateAudioSubtitles: boolean;
 };
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -59,7 +63,11 @@ export const DEFAULT_PREFERENCES: Preferences = {
   autoNextParagraph: true,
   // 复习卡自动发音比较打扰,默认关
   autoSpeakReview: false,
-  videoRate: 1
+  videoRate: 1,
+  // 教材音频按专辑连听体验更好,默认开
+  autoPlayNextAudio: true,
+  // AI 生成字幕会消耗配额,默认关,用户可在播放器或设置页一键开启
+  autoGenerateAudioSubtitles: false
 };
 
 export const ACCENT_OPTIONS: Array<{ value: SpeechAccent; label: string; hint: string }> = [
@@ -101,7 +109,9 @@ function normalize(raw: unknown): Preferences {
     videoRate:
       typeof value.videoRate === "number" && value.videoRate >= 0.5 && value.videoRate <= 2
         ? value.videoRate
-        : DEFAULT_PREFERENCES.videoRate
+        : DEFAULT_PREFERENCES.videoRate,
+    autoPlayNextAudio: value.autoPlayNextAudio !== false,
+    autoGenerateAudioSubtitles: value.autoGenerateAudioSubtitles === true
   };
 }
 
