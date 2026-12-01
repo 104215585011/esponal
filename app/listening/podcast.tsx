@@ -330,12 +330,9 @@ export default function PodcastPlayerScreen() {
 
   const seekToCue = useCallback(
     (startSec: number) => {
-      seekPodcastTo(Math.max(0, startSec));
-      if (!status.playing) {
-        togglePlay();
-      }
+      seekPodcastTo(Math.max(0, startSec), true);
     },
-    [seekPodcastTo, status.playing, togglePlay]
+    [seekPodcastTo]
   );
 
   const noteParagraphs = useMemo(() => {

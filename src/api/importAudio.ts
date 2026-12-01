@@ -1,5 +1,5 @@
-// Timestamp: 2026-11-30 21:29
-import { File } from "expo-file-system";
+// Timestamp: 2026-12-01 10:30
+import { Directory, File, Paths } from "expo-file-system";
 import { API_BASE, apiFetch, tokenStore } from "@/api/client";
 import type { LearningLanguage } from "@/lib/preferences";
 
@@ -181,18 +181,72 @@ export async function fetchAudioDetail(id: string): Promise<ImportedAudioDetailR
   return apiFetch<ImportedAudioDetailResponse>(`/api/import/${encodeURIComponent(id)}`);
 }
 
+const MAX_LOCAL_CACHE_BYTES = 25 * 1024 * 1024;
+
+function extForAudioMime(mimeType?: string | null): string {
+  const lower = (mimeType || "").toLowerCase();
+  if (lower.includes("mp4") || lower.includes("m4a")) return ".m4a";
+  if (lower.includes("wav")) return ".wav";
+  if (lower.includes("ogg")) return ".ogg";
+  if (lower.includes("aac")) return ".aac";
+  if (lower.includes("webm")) return ".webm";
+  return ".mp3";
+}
+
+/**
+ * 解析音频播放源：对 ≤25MB 的私有音频自动下载到本机缓存目录后本地播放，
+ * 彻底消除跨国 HTTP Range 回拖卡顿、静音或单句循环断流问题；下载失败则无缝回退流式地址。
+ */
 export async function resolvePlaybackSource(
   id: string,
-  streamUrl: string | null
+  streamUrl: string | null,
+  meta?: { mimeType?: string | null; sizeBytes?: number | null }
 ): Promise<{ uri: string; headers?: Record<string, string> }> {
-  if (streamUrl && /^https?:\/\//i.test(streamUrl)) {
-    return { uri: streamUrl };
-  }
   const token = await tokenStore.getAccess();
-  const path = streamUrl?.startsWith("/") ? streamUrl : `/api/import/${encodeURIComponent(id)}/file`;
+  const isExternal = Boolean(streamUrl && /^https?:\/\//i.test(streamUrl));
+  const remoteUrl = isExternal
+    ? streamUrl!
+    : `${API_BASE}${streamUrl?.startsWith("/") ? streamUrl : `/api/import/${encodeURIComponent(id)}/file`}`;
+  const headers = !isExternal && token ? { Authorization: `Bearer ${token}` } : undefined;
+
+  const expectedSize = typeof meta?.sizeBytes === "number" && meta.sizeBytes > 0 ? meta.sizeBytes : 0;
+  if (expectedSize <= MAX_LOCAL_CACHE_BYTES) {
+    try {
+      const dir = new Directory(Paths.cache, "audio-cache");
+      if (!dir.exists) {
+        dir.create({ intermediates: true });
+      }
+      const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "") || "track";
+      const ext = extForAudioMime(meta?.mimeType);
+      const cacheFile = new File(dir, `${safeId}${ext}`);
+
+      if (cacheFile.exists && typeof cacheFile.size === "number" && cacheFile.size > 1000) {
+        if (!expectedSize || Math.abs(cacheFile.size - expectedSize) <= 2048) {
+          return { uri: cacheFile.uri };
+        }
+        try {
+          cacheFile.delete();
+        } catch {
+          // ignore stale cache delete error
+        }
+      }
+
+      const downloaded = await File.downloadFileAsync(
+        remoteUrl,
+        cacheFile,
+        headers ? { headers } : undefined
+      );
+      if (downloaded.exists && typeof downloaded.size === "number" && downloaded.size > 1000) {
+        return { uri: downloaded.uri };
+      }
+    } catch {
+      // 下载缓存失败时无缝回退在线流式播放
+    }
+  }
+
   return {
-    uri: `${API_BASE}${path}`,
-    ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {})
+    uri: remoteUrl,
+    ...(headers ? { headers } : {})
   };
 }
 

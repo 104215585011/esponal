@@ -86,6 +86,7 @@ export default function ImportedAudioPlayerScreen() {
   const hasPlayedRef = useRef(false);
   const didAutoAdvanceRef = useRef(false);
   const autoGenTriggeredForIdRef = useRef<string | null>(null);
+  const lastLoopSeekAtRef = useRef(0);
   const lastSavedSecRef = useRef(0);
   const abortGenRef = useRef(false);
 
@@ -148,8 +149,10 @@ export default function ImportedAudioPlayerScreen() {
 
   useEffect(() => {
     void setAudioModeAsync({
+      allowsRecording: false,
       playsInSilentMode: true,
-      shouldPlayInBackground: true
+      shouldPlayInBackground: true,
+      interruptionMode: "doNotMix"
     }).catch(() => undefined);
   }, []);
 
@@ -185,7 +188,10 @@ export default function ImportedAudioPlayerScreen() {
         setSavedSec(saved);
         lastSavedSecRef.current = saved;
 
-        const source = await resolvePlaybackSource(id, detail.streamUrl);
+        const source = await resolvePlaybackSource(id, detail.streamUrl, {
+          mimeType: doc.mimeType,
+          sizeBytes: doc.sizeBytes
+        });
         if (cancelled) return;
         player.replace(source);
         setSourceReadyId(id);
@@ -254,8 +260,22 @@ export default function ImportedAudioPlayerScreen() {
     if (loopActive && loopIndex !== null && cues[loopIndex]) {
       const target = cues[loopIndex];
       const end = target.start + Math.max(0.6, target.dur);
-      if (t >= end) {
-        void player.seekTo(target.start);
+      if (t >= end || status.didJustFinish) {
+        const now = Date.now();
+        if (now - lastLoopSeekAtRef.current >= 450) {
+          lastLoopSeekAtRef.current = now;
+          void player
+            .seekTo(target.start)
+            .then(() => {
+              player.play();
+              try {
+                player.setPlaybackRate(rate);
+              } catch {
+                // ignore
+              }
+            })
+            .catch(() => undefined);
+        }
         return;
       }
     }
@@ -263,7 +283,7 @@ export default function ImportedAudioPlayerScreen() {
       lastSavedSecRef.current = Math.floor(t);
       void saveAudioProgress(id, t, duration > 0 ? duration : undefined).catch(() => undefined);
     }
-  }, [sourceReadyId, status.currentTime, isPlaying, loopActive, loopIndex, cues, id, duration, player]);
+  }, [sourceReadyId, status.currentTime, status.didJustFinish, isPlaying, loopActive, loopIndex, cues, id, duration, rate, player]);
 
   // Gently follow active cue
   useEffect(() => {
@@ -286,22 +306,62 @@ export default function ImportedAudioPlayerScreen() {
         () => undefined
       );
     } else {
-      if (duration > 0 && (status.currentTime ?? 0) >= duration - 0.5) {
-        void player.seekTo(0);
+      const atEnd =
+        Boolean(status.didJustFinish) ||
+        (duration > 0 && (status.currentTime ?? 0) >= duration - 0.5);
+      if (atEnd) {
+        void player
+          .seekTo(0)
+          .then(() => {
+            player.play();
+            try {
+              player.setPlaybackRate(rate);
+            } catch {
+              // ignore
+            }
+          })
+          .catch(() => {
+            player.play();
+          });
+      } else {
+        player.play();
+        try {
+          player.setPlaybackRate(rate);
+        } catch {
+          // ignore
+        }
       }
-      player.play();
     }
-  }, [isPlaying, player, id, status.currentTime, duration]);
+  }, [isPlaying, player, id, status.currentTime, status.didJustFinish, duration, rate]);
 
   const seekTo = useCallback(
     (sec: number, autoPlay = false) => {
       const clamped = Math.max(0, duration > 0 ? Math.min(duration, sec) : sec);
-      void player.seekTo(clamped);
-      if (autoPlay && !isPlaying) {
-        player.play();
-      }
+      const shouldResume = autoPlay || isPlaying || Boolean(player.playing);
+      // 必须先等 ExoPlayer seekTo 完成再调用 play()，并消除 isPlaying 陈旧状态导致的回拖静音
+      void player
+        .seekTo(clamped)
+        .then(() => {
+          if (shouldResume) {
+            player.play();
+            try {
+              player.setPlaybackRate(rate);
+            } catch {
+              // ignore
+            }
+          }
+        })
+        .catch(() => {
+          if (shouldResume) {
+            try {
+              player.play();
+            } catch {
+              // ignore
+            }
+          }
+        });
     },
-    [duration, isPlaying, player]
+    [duration, isPlaying, player, rate]
   );
 
   const jumpBy = useCallback(

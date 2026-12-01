@@ -68,7 +68,7 @@ interface BackgroundMediaContextValue {
   openPodcast: (track: ActivePodcastTrack) => void;
   togglePodcastPlay: () => void;
   pausePodcast: () => void;
-  seekPodcastTo: (sec: number) => void;
+  seekPodcastTo: (sec: number, autoPlay?: boolean) => void;
   jumpPodcastBy: (delta: number) => void;
   setPodcastRate: (rate: number) => void;
   togglePodcastLoop: () => void;
@@ -318,13 +318,35 @@ export function BackgroundMediaProvider({ children }: { children: ReactNode }) {
   ]);
 
   const seekPodcastTo = useCallback(
-    (sec: number) => {
+    (sec: number, autoPlay = false) => {
       if (!activePodcast) return;
       const total = podcastStatus.duration > 0 ? podcastStatus.duration : activePodcast.durationSec ?? 3600;
       const clamped = Math.max(0, Math.min(total, sec));
-      void podcastPlayer.seekTo(clamped);
+      const shouldResume = autoPlay || Boolean(podcastStatus.playing || podcastPlayer.playing);
+      void podcastPlayer
+        .seekTo(clamped)
+        .then(() => {
+          if (shouldResume) {
+            setVideoPlayingState(false);
+            podcastPlayer.play();
+            try {
+              podcastPlayer.setPlaybackRate(podcastRate, "medium");
+            } catch {
+              // ignore
+            }
+          }
+        })
+        .catch(() => {
+          if (shouldResume) {
+            try {
+              podcastPlayer.play();
+            } catch {
+              // ignore
+            }
+          }
+        });
     },
-    [activePodcast, podcastPlayer, podcastStatus.duration]
+    [activePodcast, podcastPlayer, podcastRate, podcastStatus.duration, podcastStatus.playing]
   );
 
   const jumpPodcastBy = useCallback(
