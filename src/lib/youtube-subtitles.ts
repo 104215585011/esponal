@@ -207,6 +207,12 @@ export async function fetchYouTubeInnerTubeSubtitles(
     return relayCues;
   }
 
+  // Vercel 云机房 IP 会被 YouTube InnerTube 直接返回 LOGIN_REQUIRED，
+  // 跳过 2 轮串行无效直连（节省 1–24s），交由 Supadata 或移动端本地直连拉取。
+  if (process.env.VERCEL === "1" && process.env.YOUTUBE_DIRECT_ON_VERCEL !== "1") {
+    return [];
+  }
+
   const hl = (lang || "es").trim().toLowerCase().split(/[-_]/)[0] || "es";
 
   for (const profile of INNERTUBE_CLIENTS) {

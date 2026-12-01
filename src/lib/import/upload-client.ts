@@ -32,6 +32,28 @@ const PROXY_UPLOAD_MAX_FILE_BYTES = 4 * 1024 * 1024;
 const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".wav", ".ogg", ".aac", ".webm"];
 const PRESIGN_TIMEOUT_MS = 15_000;
 const DOCUMENT_TIMEOUT_MS = 20_000;
+const COS_CIRCUIT_KEY = "esponal.import.cos_blocked_until.v1";
+const COS_CIRCUIT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function isCosCircuitOpen(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const raw = window.localStorage.getItem(COS_CIRCUIT_KEY);
+    const until = raw ? Number(raw) : 0;
+    return Number.isFinite(until) && until > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function tripCosCircuit(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(COS_CIRCUIT_KEY, String(Date.now() + COS_CIRCUIT_TTL_MS));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
 
 class CosUploadError extends Error {
   constructor(
@@ -411,7 +433,7 @@ export async function uploadImportedDocument({
   const canFallbackToProxy = file.size <= PROXY_UPLOAD_MAX_FILE_BYTES;
   const contentType = inferUploadContentType(file, kind);
 
-  if (preferProxy && canFallbackToProxy) {
+  if ((preferProxy || isCosCircuitOpen()) && canFallbackToProxy) {
     return uploadViaProxy(file, {
       title,
       folder,
@@ -506,6 +528,7 @@ export async function uploadImportedDocument({
         error.status === 408 ||
         error.status >= 500)
     ) {
+      tripCosCircuit();
       onCosFailed?.();
       if (canFallbackToProxy) {
         onProgress?.(0);
