@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:40
 import { prisma } from "../prisma.ts";
 import { deduct, grantSignup } from "./account.ts";
 import { SIGNUP_GRANT_MINOR } from "./config.ts";
@@ -33,6 +33,7 @@ export async function ensureSignupGrant(userId: string): Promise<void> {
       data: {
         signupGranted: true,
         creditBalanceMinor: { increment: next.balanceMinor - user.creditBalanceMinor },
+        lastRefillAt: new Date(),
       },
     });
     if (!updated.count) return;

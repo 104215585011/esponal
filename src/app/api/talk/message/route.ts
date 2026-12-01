@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:35
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { withApiUsage } from "@/lib/api-usage";
 import { NextResponse } from "next/server";
@@ -6,6 +6,13 @@ import { ACTION_COST_MINOR } from "@/lib/credits/config";
 import { requireCredits } from "@/lib/credits/runtime";
 import { spendCredits } from "@/lib/credits/service";
 import { prisma } from "@/lib/prisma";
+import { checkRateLimit, getRetryAfterSec, talkLimiter } from "@/lib/ratelimit";
+import {
+  acquireUserAiLock,
+  aiBudgetExceededResponse,
+  aiBusyResponse,
+  checkGlobalAiBudget
+} from "@/lib/security/ai-guard";
 import { getTalkCharacterById } from "@/lib/talk/characters";
 import { normalizeTargetWords, streamChatMessage } from "@/lib/talk/chat-service";
 import { getMessageEncryptionSecret } from "@/lib/talk/env";
@@ -44,6 +51,21 @@ export async function POST(request: Request) {
 async function handleRequest(request: Request, userId: string | null) {
 
   if (!userId) return jsonError(401, "UNAUTHORIZED", "登录后再来聊");
+
+  const rateLimit = await checkRateLimit(talkLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return new Response(
+      JSON.stringify({ error: { code: "RATE_LIMITED", message: "发送太快了，请稍后再试" }, retryAfterSec }),
+      {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "Retry-After": String(retryAfterSec)
+        }
+      }
+    );
+  }
 
   let body: Body;
   try {
@@ -84,6 +106,16 @@ async function handleRequest(request: Request, userId: string | null) {
   if (!creditGuard.ok) {
     const status = creditGuard.code === "UNAUTHORIZED" ? 401 : 402;
     return jsonError(status, creditGuard.code, creditsErrorMessage(creditGuard.code));
+  }
+
+  const budget = await checkGlobalAiBudget("deepseek", userId, 1);
+  if (!budget.allowed) {
+    return aiBudgetExceededResponse();
+  }
+
+  const lock = await acquireUserAiLock(userId, "talk", 65);
+  if (!lock.acquired) {
+    return aiBusyResponse();
   }
 
   const encryptionSecret = getMessageEncryptionSecret();
@@ -136,6 +168,8 @@ async function handleRequest(request: Request, userId: string | null) {
     } catch (error) {
       const message = error instanceof Error ? error.message : "stream failed";
       return jsonError(502, "CHAT_FAILED", message);
+    } finally {
+      await lock.release();
     }
 
     if (!done) {
@@ -191,6 +225,8 @@ async function handleRequest(request: Request, userId: string | null) {
         const message = error instanceof Error ? error.message : "stream failed";
         controller.enqueue(encodeSse("error", { message }));
         controller.close();
+      } finally {
+        await lock.release();
       }
     }
   });

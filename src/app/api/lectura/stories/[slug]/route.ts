@@ -1,6 +1,6 @@
-// Timestamp: 2026-11-18 11:18
+// Timestamp: 2026-12-01 15:42
 import { NextResponse } from "next/server";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import {
   getCatalogStoryBySlug,
   getNextRecommendationAfterRead
@@ -16,7 +16,13 @@ export async function GET(
   request: Request,
   { params }: { params: { slug: string } }
 ) {
-  const userId = await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
   const slug = params.slug;
   const story = await getCatalogStoryBySlug(slug);
 

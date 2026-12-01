@@ -1,16 +1,19 @@
+// Timestamp: 2026-12-01 15:42
 import { NextResponse } from "next/server";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { grammarTopics } from "../../../../../../content/grammar/topics";
 
-/**
- * GET /api/mobile/grammar/[slug]
- *
- * 单篇语法详情(含变位表、规则、例句、ser/estar 对比、相关话题)。
- * 数据源与 Web 端 /grammar/[slug] 同一份,字段原样透出。
- */
+export const dynamic = "force-dynamic";
 
-export const revalidate = 3600;
+export async function GET(request: Request, context: { params: { slug: string } }) {
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
 
-export async function GET(_request: Request, context: { params: { slug: string } }) {
   const slug = context.params.slug;
   const topic = grammarTopics.find((item) => item.slug === slug);
 
@@ -20,6 +23,6 @@ export async function GET(_request: Request, context: { params: { slug: string }
 
   return NextResponse.json(
     { topic },
-    { headers: { "Cache-Control": "public, max-age=300, s-maxage=3600" } }
+    { headers: { "Cache-Control": "private, max-age=300" } }
   );
 }

@@ -1,14 +1,16 @@
-// Timestamp: 2026-11-24 11:01
+// Timestamp: 2026-12-01 15:35
 import { meteredFetch, recordApiUsage, withApiUsage } from "@/lib/api-usage";
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { NextResponse } from "next/server";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { ACTION_COST_MINOR } from "@/lib/credits/config";
 import { requireCredits } from "@/lib/credits/runtime";
 import { spendCredits } from "@/lib/credits/service";
 import { getLocalWhisperSubtitles } from "@/lib/localWhisper";
 import { reportSubtitleFailure } from "@/lib/monitor";
+import { aiHeavyLimiter, checkRateLimit, getRetryAfterSec } from "@/lib/ratelimit";
 import { redis } from "@/lib/redis";
+import { aiBudgetExceededResponse, checkGlobalAiBudget } from "@/lib/security/ai-guard";
 import { fetchYouTubeJson, getCachedJson } from "@/lib/youtube";
 import { fetchYouTubeInnerTubeSubtitles } from "@/lib/youtube-subtitles";
 import {
@@ -579,9 +581,13 @@ async function resolveSentenceSegmentedCues(
 }
 
 export async function GET(request: Request) {
-  // PLATFORM-001: 字幕是公开资源但登录后有更好体验(个性化缓存/额度),
-  // 用 optional 通道 —— Bearer 或 cookie 都能认,cookie 异常也不阻断。
-  const userId = await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: creditsErrorMessage("UNAUTHORIZED") } },
+      { status: 401, headers: { "Cache-Control": "no-store", "X-Subtitle-Source": "none" } }
+    );
+  }
   const { searchParams } = new URL(request.url);
   const videoId = searchParams.get("v")?.trim() ?? "";
   const lang = searchParams.get("lang")?.trim() || "es";
@@ -636,6 +642,20 @@ export async function GET(request: Request) {
         }
       }
     );
+  }
+
+  const rateLimit = await checkRateLimit(aiHeavyLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return NextResponse.json(
+      { error: "rate limited", retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+    );
+  }
+
+  const budget = await checkGlobalAiBudget("supadata", userId, 1);
+  if (!budget.allowed) {
+    return aiBudgetExceededResponse();
   }
 
   try {

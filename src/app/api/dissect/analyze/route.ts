@@ -1,13 +1,20 @@
-// Timestamp: 2026-11-18 10:58
-import { meteredFetch } from "@/lib/api-usage";
+// Timestamp: 2026-12-01 15:28
+import { createHash } from "node:crypto";
+import { meteredFetch, withApiUsage } from "@/lib/api-usage";
 import { NextResponse } from "next/server";
+import { getAuthedUserId } from "@/lib/api-auth";
 import {
   buildFallbackDissectionAnalysis,
   type DissectAnalysisResult,
   type DissectImpliedSubject,
   type ImpliedSubjectType
 } from "@/app/dissect/analysis";
+import { checkRateLimit, dissectLimiter, getRetryAfterSec } from "@/lib/ratelimit";
+import { redis } from "@/lib/redis";
+import { aiBudgetExceededResponse, checkGlobalAiBudget } from "@/lib/security/ai-guard";
 import { getDeepseekConfig, isConfiguredSecret } from "@/lib/talk/env";
+
+const DISSECT_CACHE_TTL_SEC = 60 * 60 * 24 * 7;
 
 type RawModelResponse = {
   tokens?: Array<{
@@ -144,27 +151,62 @@ async function analyzeWithDeepseek(sentence: string) {
 }
 
 export async function POST(request: Request) {
-  const body = (await request.json().catch(() => null)) as { sentence?: unknown } | null;
-  const sentence = typeof body?.sentence === "string" ? body.sentence.trim() : "";
-
-  if (!sentence) {
-    return NextResponse.json({ error: "sentence is required" }, { status: 400 });
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
   }
 
-  if (sentence.length > 300) {
-    return NextResponse.json({ error: "sentence is too long" }, { status: 400 });
-  }
+  return withApiUsage(userId, async () => {
+    const rateLimit = await checkRateLimit(dissectLimiter, request, userId);
+    if (!rateLimit.allowed) {
+      const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+      return NextResponse.json(
+        { error: "rate limited", retryAfterSec },
+        { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+      );
+    }
 
-  try {
-    const analysis =
-      (await analyzeWithDeepseek(sentence).catch((error) => {
-        console.warn("Dissect analyze model failed", error);
-        return null;
-      })) ?? (await buildFallbackDissectionAnalysis(sentence));
+    const body = (await request.json().catch(() => null)) as { sentence?: unknown } | null;
+    const sentence = typeof body?.sentence === "string" ? body.sentence.trim() : "";
 
-    return NextResponse.json(analysis);
-  } catch (error) {
-    console.error("Dissect analyze failed", error);
-    return NextResponse.json({ error: "analysis failed" }, { status: 500 });
-  }
+    if (!sentence) {
+      return NextResponse.json({ error: "sentence is required" }, { status: 400 });
+    }
+
+    if (sentence.length > 300) {
+      return NextResponse.json({ error: "sentence is too long" }, { status: 400 });
+    }
+
+    const cacheKey = `dissect:v1:${createHash("sha256").update(sentence).digest("hex").slice(0, 24)}`;
+    try {
+      const cached = await redis.get(cacheKey);
+      if (cached) {
+        return NextResponse.json(JSON.parse(cached) as DissectAnalysisResult);
+      }
+    } catch {
+      // Cache miss or Redis unavailable; proceed to analysis.
+    }
+
+    const budget = await checkGlobalAiBudget("deepseek", userId, 1);
+    if (!budget.allowed) {
+      return aiBudgetExceededResponse();
+    }
+
+    try {
+      const analysis =
+        (await analyzeWithDeepseek(sentence).catch((error) => {
+          console.warn("Dissect analyze model failed", error);
+          return null;
+        })) ?? (await buildFallbackDissectionAnalysis(sentence));
+
+      void redis.set(cacheKey, JSON.stringify(analysis), "EX", DISSECT_CACHE_TTL_SEC).catch(() => {});
+      return NextResponse.json(analysis);
+    } catch (error) {
+      console.error("Dissect analyze failed", error);
+      return NextResponse.json({ error: "analysis failed" }, { status: 500 });
+    }
+  });
 }

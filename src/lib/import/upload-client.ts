@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 23:12
+// Timestamp: 2026-12-01 15:20
 
 export type UploadImportKind = "epub" | "pdf" | "audio";
 
@@ -21,19 +21,21 @@ type PresignResponse = {
   contentType: string;
   maxFileBytes: number;
   error?: string;
+  message?: string;
 };
 
 type DocumentResponse = {
   document?: unknown;
   error?: string;
+  message?: string;
 };
 
 const PROXY_UPLOAD_MAX_FILE_BYTES = 4 * 1024 * 1024;
 const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".wav", ".ogg", ".aac", ".webm"];
 const PRESIGN_TIMEOUT_MS = 15_000;
 const DOCUMENT_TIMEOUT_MS = 20_000;
-const COS_CIRCUIT_KEY = "esponal.import.cos_blocked_until.v1";
-const COS_CIRCUIT_TTL_MS = 24 * 60 * 60 * 1000;
+const COS_CIRCUIT_KEY = "esponal.import.oss_blocked_until.v2";
+const COS_CIRCUIT_TTL_MS = 30 * 60 * 1000;
 
 function isCosCircuitOpen(): boolean {
   if (typeof window === "undefined") return false;
@@ -368,7 +370,7 @@ function uploadViaProxy(
         reject(new Error("proxy_upload_timeout"));
         return;
       }
-      reject(new Error(payload.error ?? `proxy_upload_failed:${request.status}`));
+      reject(new Error(payload.message ?? payload.error ?? `proxy_upload_failed:${request.status}`));
     };
 
     request.onerror = () => {
@@ -501,7 +503,7 @@ export async function uploadImportedDocument({
         });
       }
     }
-    throw new Error(presignPayload.error ?? `presign_failed:${presignResponse.status}`);
+    throw new Error(presignPayload.message ?? presignPayload.error ?? `presign_failed:${presignResponse.status}`);
   }
 
   onStage?.("云存储直传中…");

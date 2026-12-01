@@ -1,15 +1,19 @@
-// Timestamp: 2026-11-15 03:18
+// Timestamp: 2026-12-01 15:42
 import { NextResponse } from "next/server";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { SPANISH_ALPHABET } from "../../../../../content/phonics/alphabet";
 
-/**
- * GET /api/mobile/phonics
- *
- * 27 个西语字母与发音规则，直接复用 Web 端 content/phonics/alphabet.ts。
- */
-export const revalidate = 3600;
+export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: Request) {
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
+
   return NextResponse.json(
     {
       letters: SPANISH_ALPHABET.map((item) => ({
@@ -22,6 +26,6 @@ export async function GET() {
         rules: item.rules ?? [],
       })),
     },
-    { headers: { "Cache-Control": "public, max-age=300, s-maxage=3600" } }
+    { headers: { "Cache-Control": "private, max-age=300" } }
   );
 }

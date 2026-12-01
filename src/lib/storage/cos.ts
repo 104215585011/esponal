@@ -1,4 +1,4 @@
-// Timestamp: 2026-06-09 12:20
+// Timestamp: 2026-12-01 15:20
 import { createHash, createHmac } from "node:crypto";
 
 type PresignInput = {
@@ -12,12 +12,66 @@ type PresignInput = {
 const DEFAULT_GET_EXPIRES_SECONDS = 900;
 const DEFAULT_PUT_EXPIRES_SECONDS = 900;
 
+type AliyunOssConfig = {
+  bucket: string;
+  regionHost: string;
+  customDomain: string | null;
+  accessKeyId: string;
+  accessKeySecret: string;
+};
+
 function readRequiredEnv(name: string) {
   const value = process.env[name]?.trim();
   if (!value) {
     throw new Error(`Missing ${name}`);
   }
   return value;
+}
+
+function normalizeAliyunOssRegion(rawRegion: string): string {
+  const cleaned = rawRegion
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\.aliyuncs\.com.*$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+  if (!cleaned) return "";
+  return cleaned.startsWith("oss-") ? cleaned : `oss-${cleaned}`;
+}
+
+function getAliyunOssConfig(): AliyunOssConfig | null {
+  const bucket = process.env.OSS_BUCKET?.trim() ?? "";
+  const rawRegion = process.env.OSS_REGION?.trim() ?? "";
+  const accessKeyId = process.env.OSS_ACCESS_KEY_ID?.trim() ?? "";
+  const accessKeySecret = process.env.OSS_ACCESS_KEY_SECRET?.trim() ?? "";
+  if (!bucket || !rawRegion || !accessKeyId || !accessKeySecret) {
+    return null;
+  }
+  const regionHost = normalizeAliyunOssRegion(rawRegion);
+  if (!regionHost) return null;
+  const rawCustom = process.env.OSS_CUSTOM_DOMAIN?.trim() ?? "";
+  const customDomain = rawCustom
+    ? rawCustom.replace(/^https?:\/\//i, "").replace(/\/+$/g, "")
+    : null;
+  return {
+    bucket,
+    regionHost,
+    customDomain,
+    accessKeyId,
+    accessKeySecret,
+  };
+}
+
+export function getActiveStorageProvider(): "aliyun-oss" | "tencent-cos" | "none" {
+  if (getAliyunOssConfig()) return "aliyun-oss";
+  if (
+    process.env.COS_SECRET_ID?.trim() &&
+    process.env.COS_SECRET_KEY?.trim() &&
+    process.env.COS_BUCKET?.trim() &&
+    process.env.COS_REGION?.trim()
+  ) {
+    return "tencent-cos";
+  }
+  return "none";
 }
 
 function hmac(key: Buffer | string, value: string) {
@@ -34,6 +88,7 @@ function formatAmzDate(date: Date) {
 
 function encodeKeyPath(key: string) {
   return key
+    .replace(/^\/+/, "")
     .split("/")
     .map((segment) => encodeURIComponent(segment))
     .join("/");
@@ -53,7 +108,67 @@ function signingKey(secretKey: string, dateStamp: string, region: string) {
   return hmac(serviceKey, "aws4_request");
 }
 
+/**
+ * Generates an Aliyun OSS V1 Query-String presigned URL.
+ * Works across all OSS regions (including oss-cn-hongkong) for GET, PUT, and DELETE.
+ */
+function presignAliyunOss(
+  method: "DELETE" | "GET" | "PUT",
+  input: PresignInput,
+  cfg: AliyunOssConfig
+): string {
+  const expiresSeconds =
+    input.expiresSeconds ??
+    (method === "GET" ? DEFAULT_GET_EXPIRES_SECONDS : DEFAULT_PUT_EXPIRES_SECONDS);
+  const expires = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(expiresSeconds));
+  const cleanKey = input.key.replace(/^\/+/, "");
+  const contentType = method === "PUT" ? (input.contentType ?? "") : "";
+
+  const subResourceParams: Record<string, string> = {};
+  if (input.responseContentDisposition) {
+    subResourceParams["response-content-disposition"] = input.responseContentDisposition;
+  }
+  if (input.responseContentType) {
+    subResourceParams["response-content-type"] = input.responseContentType;
+  }
+
+  const subResourceEntries = Object.entries(subResourceParams).sort(([a], [b]) =>
+    a.localeCompare(b)
+  );
+  const canonicalResource =
+    subResourceEntries.length > 0
+      ? `/${cfg.bucket}/${cleanKey}?${subResourceEntries.map(([k, v]) => `${k}=${v}`).join("&")}`
+      : `/${cfg.bucket}/${cleanKey}`;
+
+  const stringToSign = [
+    method,
+    "",
+    contentType,
+    String(expires),
+    canonicalResource,
+  ].join("\n");
+
+  const signature = createHmac("sha1", cfg.accessKeySecret)
+    .update(stringToSign)
+    .digest("base64");
+
+  const queryParts = [
+    `OSSAccessKeyId=${encodeURIComponent(cfg.accessKeyId)}`,
+    `Expires=${expires}`,
+    `Signature=${encodeURIComponent(signature)}`,
+    ...subResourceEntries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`),
+  ];
+
+  const host = cfg.customDomain || `${cfg.bucket}.${cfg.regionHost}.aliyuncs.com`;
+  return `https://${host}/${encodeKeyPath(cleanKey)}?${queryParts.join("&")}`;
+}
+
 async function presign(method: "DELETE" | "GET" | "PUT", input: PresignInput) {
+  const aliyunOss = getAliyunOssConfig();
+  if (aliyunOss) {
+    return presignAliyunOss(method, input, aliyunOss);
+  }
+
   const secretId = readRequiredEnv("COS_SECRET_ID");
   const secretKey = readRequiredEnv("COS_SECRET_KEY");
   const bucket = readRequiredEnv("COS_BUCKET");

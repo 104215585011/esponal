@@ -1,6 +1,8 @@
-// Timestamp: 2026-11-15 14:35
+// Timestamp: 2026-12-01 15:30
 import { NextResponse } from "next/server";
+import { getAuthedUserId, verifyBearerToken } from "@/lib/api-auth";
 import { isAllowedPodcastAudioUrl } from "@/lib/listening-audio";
+import { audioProxyLimiter, checkRateLimit, getRetryAfterSec } from "@/lib/ratelimit";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -11,6 +13,24 @@ export const maxDuration = 60;
  */
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
+  const queryToken = searchParams.get("token")?.trim() ?? "";
+  const userId = (await getAuthedUserId(request)) ?? (queryToken ? await verifyBearerToken(queryToken) : null);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
+
+  const rateLimit = await checkRateLimit(audioProxyLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return NextResponse.json(
+      { error: "rate limited", retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+    );
+  }
+
   const rawUrl = searchParams.get("url")?.trim() ?? "";
   const target = isAllowedPodcastAudioUrl(rawUrl);
 
@@ -45,8 +65,7 @@ export async function GET(request: Request) {
     const headers = new Headers();
     headers.set("Content-Type", upstream.headers.get("content-type") || "audio/mpeg");
     headers.set("Accept-Ranges", upstream.headers.get("accept-ranges") || "bytes");
-    headers.set("Cache-Control", "public, max-age=3600");
-    headers.set("Access-Control-Allow-Origin", "*");
+    headers.set("Cache-Control", "private, max-age=3600");
 
     const contentLength = upstream.headers.get("content-length");
     if (contentLength) headers.set("Content-Length", contentLength);

@@ -1,7 +1,8 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:35
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { withApiUsage } from "@/lib/api-usage";
 import { NextResponse } from "next/server";
+import { checkRateLimit, getRetryAfterSec, talkSpeechLimiter } from "@/lib/ratelimit";
 import { transcribeViaWhisperTunnel } from "@/lib/talk/whisper-client";
 import { getAuthedUserId } from "@/lib/api-auth";
 
@@ -19,6 +20,15 @@ export async function POST(request: Request) {
 async function handleRequest(request: Request, userId: string | null) {
   if (!userId) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  const rateLimit = await checkRateLimit(talkSpeechLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return NextResponse.json(
+      { error: "rate limited", retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+    );
   }
 
   const body = (await request.json().catch(() => ({}))) as Body;

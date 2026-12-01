@@ -1,10 +1,11 @@
-// Timestamp: 2026-11-30 21:21
+// Timestamp: 2026-12-01 15:42
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getAuthedUserId } from "@/lib/api-auth";
 import { getAuthOptions } from "@/lib/auth";
 import { inferAudioMimeType } from "@/lib/import/audio-subtitles";
+import { checkUserImportStorageQuota } from "@/lib/import/quota";
 import { createImportedDocument } from "@/lib/import/service";
 import { resolveRequestLanguage } from "@/lib/languages";
 
@@ -76,6 +77,21 @@ export async function POST(request: Request) {
 
   const denied = await checkAdminFeature(userId, "import");
   if (denied) return denied;
+
+  const quota = await checkUserImportStorageQuota(userId, sizeBytes);
+  if (!quota.allowed) {
+    return NextResponse.json(
+      {
+        error: quota.reason ?? "storage_quota_exceeded",
+        message: quota.message,
+        usedBytes: quota.usedBytes,
+        maxBytes: quota.maxBytes,
+        usedFiles: quota.usedFiles,
+        maxFiles: quota.maxFiles,
+      },
+      { status: 403 }
+    );
+  }
 
   const document = await createImportedDocument({
     userId,

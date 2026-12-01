@@ -72,11 +72,13 @@ test("CREDITS deduct: insufficient leaves balance unchanged, ok=false (never neg
   assert.equal(result.balanceMinor, 20);
 });
 
-test("CREDITS refill: free source never refills (one-time)", async () => {
+test("CREDITS refill: free source resets monthly to 50 credits (5000 minor, no rollover)", async () => {
   const { applyMonthlyRefill } = await import("../src/lib/credits/account.ts");
   const result = applyMonthlyRefill({ plan: "free", source: "free", balanceMinor: 10 });
+  assert.equal(result.balanceMinor, 5000);
 
-  assert.equal(result.balanceMinor, 10);
+  const capped = applyMonthlyRefill({ plan: "free", source: "free", balanceMinor: 4200 });
+  assert.equal(capped.balanceMinor, 5000);
 });
 
 test("CREDITS refill: subscription OVERWRITES to monthly amount (no rollover)", async () => {

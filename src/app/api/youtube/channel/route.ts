@@ -1,5 +1,5 @@
-// Timestamp: 2026-11-18 10:58
-import { getOptionalUserId } from "@/lib/api-auth";
+// Timestamp: 2026-12-01 15:32
+import { getAuthedUserId } from "@/lib/api-auth";
 import { withApiUsage } from "@/lib/api-usage";
 import { NextResponse } from "next/server";
 import {
@@ -13,13 +13,19 @@ import { fetchChannelVideosCached } from "@/lib/youtube-channel";
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const userId = await getOptionalUserId(request);
-  return withApiUsage(userId, () => handleRequest(request));
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
+  return withApiUsage(userId, () => handleRequest(request, userId));
 }
 
-async function handleRequest(request: Request) {
+async function handleRequest(request: Request, userId: string) {
   try {
-    const rateLimit = await checkRateLimit(channelLimiter, request, null);
+    const rateLimit = await checkRateLimit(channelLimiter, request, userId);
 
     if (!rateLimit.allowed) {
       const retryAfterSec = getRetryAfterSec(rateLimit.reset);

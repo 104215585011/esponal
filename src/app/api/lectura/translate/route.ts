@@ -1,11 +1,12 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:30
 import { withApiUsage } from "@/lib/api-usage";
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { normalizeLanguage } from "@/lib/languages";
 import { checkRateLimit, getRetryAfterSec, translateLimiter } from "@/lib/ratelimit";
 import { redis } from "@/lib/redis";
+import { aiBudgetExceededResponse, checkGlobalAiBudget } from "@/lib/security/ai-guard";
 import { translateTextToZh } from "@/lib/translate";
 
 export const runtime = "nodejs";
@@ -45,11 +46,17 @@ async function translateOne(text: string, sourceLang: string): Promise<string> {
  * 批量将短文 / 书架阅读器段落翻译为简体中文（30 天 Redis 缓存），支持中西/多语种对照。
  */
 export async function POST(request: Request) {
-  const userId = await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
   return withApiUsage(userId, () => handleRequest(request, userId));
 }
 
-async function handleRequest(request: Request, userId: string | null) {
+async function handleRequest(request: Request, userId: string) {
 
   const rateLimit = await checkRateLimit(translateLimiter, request, userId);
 
@@ -78,6 +85,11 @@ async function handleRequest(request: Request, userId: string | null) {
   const paragraphs = body.paragraphs
     .filter((p): p is string => typeof p === "string")
     .slice(0, MAX_PARAGRAPHS);
+
+  const budget = await checkGlobalAiBudget("deepseek", userId, Math.max(1, Math.ceil(paragraphs.length / 5)));
+  if (!budget.allowed) {
+    return aiBudgetExceededResponse();
+  }
 
   const translations: string[] = new Array(paragraphs.length).fill("");
   const concurrency = 5;

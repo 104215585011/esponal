@@ -1,4 +1,4 @@
-// Timestamp: 2026-06-04 17:19
+// Timestamp: 2026-12-01 15:40
 import { PLAN_CONFIG, SIGNUP_GRANT_MINOR, type CreditSource, type Plan } from "./config.ts";
 
 export type BalanceAccount = {
@@ -32,7 +32,7 @@ export function applyMonthlyRefill(account: RefillAccount): RefillAccount {
   const config = PLAN_CONFIG[account.plan];
 
   if (config.source === "free") {
-    return { ...account, balanceMinor: account.balanceMinor };
+    return { ...account, balanceMinor: config.monthlyMinor };
   }
 
   if (config.source === "subscription") {

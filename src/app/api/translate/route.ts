@@ -1,8 +1,8 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:28
 import { withApiUsage } from "@/lib/api-usage";
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { reportTranslateFailure } from "@/lib/monitor";
 import {
   checkRateLimit,
@@ -10,6 +10,7 @@ import {
   translateLimiter
 } from "@/lib/ratelimit";
 import { redis } from "@/lib/redis";
+import { aiBudgetExceededResponse, checkGlobalAiBudget } from "@/lib/security/ai-guard";
 import { resolveRequestLanguage } from "@/lib/languages";
 import { translateEsToZh, translateTextToZh } from "@/lib/translate";
 
@@ -43,13 +44,17 @@ async function safeCacheSet(cacheKey: string, translation: string) {
 }
 
 export async function POST(request: Request) {
-  const userId = await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
   return withApiUsage(userId, () => handleRequest(request, userId));
 }
 
-async function handleRequest(request: Request, userId: string | null) {
-  // PLATFORM-001: 翻译登录非必需(匿名也能翻,只是限流 key 不同)
-
+async function handleRequest(request: Request, userId: string) {
   const rateLimit = await checkRateLimit(translateLimiter, request, userId);
 
   if (!rateLimit.allowed) {
@@ -94,6 +99,11 @@ async function handleRequest(request: Request, userId: string | null) {
 
     if (cached) {
       return NextResponse.json({ translation: cached, cached: true });
+    }
+
+    const budget = await checkGlobalAiBudget("deepseek", userId, 1);
+    if (!budget.allowed) {
+      return aiBudgetExceededResponse();
     }
 
     try {

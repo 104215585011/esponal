@@ -1,6 +1,6 @@
-// Timestamp: 2026-11-17 15:05
+// Timestamp: 2026-12-01 15:38
 import { NextResponse } from "next/server";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { normalizeLanguage } from "@/lib/languages";
 import { CURATED_PODCASTS, fetchPodcastEpisodes } from "@/lib/podcasts";
 
@@ -10,7 +10,13 @@ import { CURATED_PODCASTS, fetchPodcastEpisodes } from "@/lib/podcasts";
  * 按学习语种返回精选播客节目单与真实 MP3 单集（供移动端播客精听播放器使用）。
  */
 export async function GET(request: Request) {
-  await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
   const { searchParams } = new URL(request.url);
   const forceRefresh = searchParams.get("refresh") === "1";
   const langParam = searchParams.get("lang") ?? searchParams.get("language");

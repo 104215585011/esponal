@@ -1,6 +1,6 @@
-// Timestamp: 2026-11-18 10:15
+// Timestamp: 2026-12-01 15:38
 import { NextResponse } from "next/server";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { getUnifiedVideoFeed } from "@/lib/video-feed";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +14,13 @@ export const dynamic = "force-dynamic";
  * - 控制单个频道在首页推荐中的占比，支持 ?level=A1|A2|B1、?channelId=...、?seed=...。
  */
 export async function GET(request: Request) {
-  const userId = await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
   const { searchParams } = new URL(request.url);
   const lang = searchParams.get("lang") ?? searchParams.get("language");
   const level = searchParams.get("level");

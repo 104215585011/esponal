@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 21:21
+// Timestamp: 2026-12-01 15:42
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
@@ -12,8 +12,10 @@ import {
 } from "@/lib/import/audio-subtitles";
 import { parseEpubForReader } from "@/lib/import/epub";
 import { parsePdfForReader } from "@/lib/import/pdf";
+import { checkUserImportStorageQuota } from "@/lib/import/quota";
 import { createImportedDocument } from "@/lib/import/service";
 import { resolveRequestLanguage } from "@/lib/languages";
+import { checkRateLimit, getRetryAfterSec, uploadLimiter } from "@/lib/ratelimit";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -178,6 +180,30 @@ export async function POST(request: Request) {
 
   const denied = await checkAdminFeature(userId, "import");
   if (denied) return denied;
+
+  const rateLimit = await checkRateLimit(uploadLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return NextResponse.json(
+      { error: "rate_limited", message: "上传过于频繁，请稍后再试", retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+    );
+  }
+
+  const quota = await checkUserImportStorageQuota(userId, sizeBytes);
+  if (!quota.allowed) {
+    return NextResponse.json(
+      {
+        error: quota.reason ?? "storage_quota_exceeded",
+        message: quota.message,
+        usedBytes: quota.usedBytes,
+        maxBytes: quota.maxBytes,
+        usedFiles: quota.usedFiles,
+        maxFiles: quota.maxFiles,
+      },
+      { status: 403 }
+    );
+  }
 
   const document = await createImportedDocument({
     userId,

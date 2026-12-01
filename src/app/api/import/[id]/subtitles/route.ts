@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 23:32
+// Timestamp: 2026-12-01 15:38
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { checkAdminFeature } from "@/lib/admin-policy";
@@ -9,6 +9,13 @@ import { calculateAudioSubtitleCostMinor, toDisplay } from "@/lib/credits/config
 import { requireCredits } from "@/lib/credits/runtime";
 import { spendCredits } from "@/lib/credits/service";
 import { buildSignedAsrFileUrl } from "@/lib/import/asr-token";
+import { aiHeavyLimiter, checkRateLimit, getRetryAfterSec } from "@/lib/ratelimit";
+import {
+  acquireUserAiLock,
+  aiBudgetExceededResponse,
+  aiBusyResponse,
+  checkGlobalAiBudget
+} from "@/lib/security/ai-guard";
 import {
   AUDIO_DEFAULT_SLICE_BYTES,
   AUDIO_MAX_SLICE_BYTES,
@@ -164,6 +171,51 @@ export async function POST(
 
   const denied = await checkAdminFeature(userId, "subtitle");
   if (denied) return denied;
+
+  const rateLimit = await checkRateLimit(aiHeavyLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return NextResponse.json(
+      { error: "rate limited", retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+    );
+  }
+
+  const budget = await checkGlobalAiBudget("dashscope", userId, 1);
+  if (!budget.allowed) {
+    return aiBudgetExceededResponse();
+  }
+
+  const lock = await acquireUserAiLock(userId, "import-sub", 120);
+  if (!lock.acquired) {
+    return aiBusyResponse();
+  }
+
+  try {
+    return await generateImportAudioSubtitles({
+      request,
+      userId,
+      document,
+      existing,
+      force,
+      windowStartSec,
+      durationSec
+    });
+  } finally {
+    await lock.release();
+  }
+}
+
+async function generateImportAudioSubtitles(params: {
+  request: Request;
+  userId: string;
+  document: NonNullable<Awaited<ReturnType<typeof getImportedDocumentFileByIdForUser>>>;
+  existing: AudioTranscriptCue[];
+  force: boolean;
+  windowStartSec: number;
+  durationSec: number;
+}) {
+  const { request, userId, document, existing, force, windowStartSec, durationSec } = params;
 
   // 优先走整轨高精度 ASR（qwen3-asr-flash-filetrans + DeepSeek 上下文翻译）：
   // 真实毫秒级声学时间戳，不切碎 MP3 帧，一条 1–3 分钟教材音频约 5–10 秒一次完成。

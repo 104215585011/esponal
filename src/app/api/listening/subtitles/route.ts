@@ -1,8 +1,8 @@
-// Timestamp: 2026-11-30 23:32
+// Timestamp: 2026-12-01 15:32
 import { meteredFetch, withApiUsage } from "@/lib/api-usage";
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { calculateAudioSubtitleCostMinor, toDisplay } from "@/lib/credits/config";
 import { requireCredits } from "@/lib/credits/runtime";
 import { spendCredits } from "@/lib/credits/service";
@@ -14,7 +14,14 @@ import {
   sliceTranscriptWindow,
   type ExtractedTranscript
 } from "@/lib/podcast-transcript";
+import { aiHeavyLimiter, checkRateLimit, getRetryAfterSec } from "@/lib/ratelimit";
 import { readJsonCache, writeJsonCache } from "@/lib/rss-shared";
+import {
+  acquireUserAiLock,
+  aiBudgetExceededResponse,
+  aiBusyResponse,
+  checkGlobalAiBudget
+} from "@/lib/security/ai-guard";
 import { isConfiguredSecret } from "@/lib/talk/env";
 
 export const runtime = "nodejs";
@@ -209,11 +216,25 @@ async function detectAudioMeta(
  * 优先解析带时间码的播客文稿，再回退到原声音频识别。
  */
 export async function POST(request: Request) {
-  const userId = await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
   return withApiUsage(userId, () => handleRequest(request, userId));
 }
 
-async function handleRequest(request: Request, userId: string | null) {
+async function handleRequest(request: Request, userId: string) {
+  const rateLimit = await checkRateLimit(aiHeavyLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return NextResponse.json(
+      { error: "rate limited", retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+    );
+  }
 
   let body: {
     audioUrl?: unknown;
@@ -300,6 +321,43 @@ async function handleRequest(request: Request, userId: string | null) {
   if (!isConfiguredSecret(apiKey) || !apiKey) {
     return NextResponse.json({ error: "subtitle_ai_unconfigured" }, { status: 503 });
   }
+
+  const budget = await checkGlobalAiBudget("dashscope", userId, 1);
+  if (!budget.allowed) {
+    return aiBudgetExceededResponse();
+  }
+
+  const lock = await acquireUserAiLock(userId, "podcast-sub", 65);
+  if (!lock.acquired) {
+    return aiBusyResponse();
+  }
+  try {
+    return await generatePodcastAiSubtitles({
+      userId,
+      target,
+      language,
+      windowStartSec,
+      durationSec,
+      urlHash,
+      cacheKey,
+      apiKey
+    });
+  } finally {
+    await lock.release();
+  }
+}
+
+async function generatePodcastAiSubtitles(params: {
+  userId: string;
+  target: URL;
+  language: string;
+  windowStartSec: number;
+  durationSec: number;
+  urlHash: string;
+  cacheKey: string;
+  apiKey: string;
+}) {
+  const { userId, target, language, windowStartSec, durationSec, urlHash, cacheKey, apiKey } = params;
 
   const metaKey = `listening:meta:v2:${urlHash}`;
   const meta = await detectAudioMeta(target.toString(), durationSec, metaKey);

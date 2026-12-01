@@ -1,10 +1,11 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:32
 import { withApiUsage } from "@/lib/api-usage";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { NextResponse } from "next/server";
 import { ACTION_COST_MINOR } from "@/lib/credits/config";
 import { requireCredits } from "@/lib/credits/runtime";
 import { spendCredits } from "@/lib/credits/service";
+import { aiBudgetExceededResponse, checkGlobalAiBudget } from "@/lib/security/ai-guard";
 import { type DictionaryEntry, lookupDictionary } from "@/lib/dictionary";
 import { resolveGermanSeparableVerb } from "@/lib/german-lexicon";
 import {
@@ -213,11 +214,17 @@ async function withSavedState<
 }
 
 export async function GET(request: Request) {
-  const userId = await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: creditsErrorMessage("UNAUTHORIZED") } },
+      { status: 401 }
+    );
+  }
   return withApiUsage(userId, () => handleRequest(request, userId));
 }
 
-async function handleRequest(request: Request, userId: string | null) {
+async function handleRequest(request: Request, userId: string) {
   const startedAt = performance.now();
   // 双通道鉴权:Web 走 cookie session,App 走 Bearer token。
   // 之前只用 getServerSession,App 的 Bearer 解不出来 → isSaved 永远 false、限流只能按 IP。
@@ -277,16 +284,19 @@ async function handleRequest(request: Request, userId: string | null) {
       );
     }
 
-    if (userId) {
-      const creditGuard = await requireCredits(userId, ACTION_COST_MINOR.lookup_fallback);
-      if (!creditGuard.ok) {
-        const code = creditGuard.code;
-        const status = code === "UNAUTHORIZED" ? 401 : 402;
-        return NextResponse.json(
-          { error: { code, message: creditsErrorMessage(code) } },
-          { status, headers: lexiconHeaders(false, "external", startedAt) }
-        );
-      }
+    const creditGuard = await requireCredits(userId, ACTION_COST_MINOR.lookup_fallback);
+    if (!creditGuard.ok) {
+      const code = creditGuard.code;
+      const status = code === "UNAUTHORIZED" ? 401 : 402;
+      return NextResponse.json(
+        { error: { code, message: creditsErrorMessage(code) } },
+        { status, headers: lexiconHeaders(false, "external", startedAt) }
+      );
+    }
+
+    const budget = await checkGlobalAiBudget("deepseek", userId, 1);
+    if (!budget.allowed) {
+      return aiBudgetExceededResponse();
     }
 
     const entry = await lookupDictionary(word, {

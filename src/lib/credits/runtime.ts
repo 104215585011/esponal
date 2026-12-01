@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:40
 import { prisma } from "../prisma.ts";
 import { applyMonthlyRefill } from "./account.ts";
 import { PLAN_CONFIG, type CreditSource, type Plan } from "./config.ts";
@@ -76,14 +76,15 @@ export async function refreshCreditsIfDue(
       return null;
     }
 
-    const config = PLAN_CONFIG[activePlan(user, now)];
-    if (config.source === "free" || !isMonthlyRefillDue(user.lastRefillAt, now)) {
+    const currentPlan = activePlan(user, now);
+    const config = PLAN_CONFIG[currentPlan];
+    if (!isMonthlyRefillDue(user.lastRefillAt, now)) {
       return user;
     }
 
     const next = applyMonthlyRefill({
-      plan: user.plan,
-      source: user.creditSource,
+      plan: currentPlan,
+      source: config.source,
       balanceMinor: user.creditBalanceMinor,
     });
     const deltaMinor = next.balanceMinor - user.creditBalanceMinor;

@@ -1,6 +1,6 @@
-// Timestamp: 2026-11-18 11:18
+// Timestamp: 2026-12-01 15:38
 import { NextResponse } from "next/server";
-import { getOptionalUserId } from "@/lib/api-auth";
+import { getAuthedUserId } from "@/lib/api-auth";
 import { normalizeLanguage } from "@/lib/languages";
 import { getLecturaFeedForUser } from "@/lib/lectura/catalog";
 
@@ -12,7 +12,13 @@ export const dynamic = "force-dynamic";
  * 读取已核验的文章库（跨来源混排、支持继续阅读、中文标题与看点、难度/题材/时长元信息）。
  */
 export async function GET(request: Request) {
-  const userId = await getOptionalUserId(request);
+  const userId = await getAuthedUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: "请先登录后再使用该功能" } },
+      { status: 401 }
+    );
+  }
   const { searchParams } = new URL(request.url);
   const forceRefresh = searchParams.get("refresh") === "1";
   const onlyCurated = searchParams.get("source") === "curated";

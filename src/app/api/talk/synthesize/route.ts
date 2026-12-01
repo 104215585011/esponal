@@ -1,6 +1,8 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:35
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { withApiUsage } from "@/lib/api-usage";
+import { checkRateLimit, getRetryAfterSec, talkSpeechLimiter } from "@/lib/ratelimit";
+import { aiBudgetExceededResponse, checkGlobalAiBudget } from "@/lib/security/ai-guard";
 import { getTalkCharacterById } from "@/lib/talk/characters";
 import { synthesizeSpeech } from "@/lib/talk/speech";
 import { getAuthedUserId } from "@/lib/api-auth";
@@ -17,6 +19,15 @@ async function handleRequest(request: Request, userId: string | null) {
     return new Response(JSON.stringify({ error: "unauthorized" }), {
       status: 401,
       headers: { "content-type": "application/json" }
+    });
+  }
+
+  const rateLimit = await checkRateLimit(talkSpeechLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return new Response(JSON.stringify({ error: "rate limited", retryAfterSec }), {
+      status: 429,
+      headers: { "content-type": "application/json", "Retry-After": String(retryAfterSec) }
     });
   }
 
@@ -45,6 +56,11 @@ async function handleRequest(request: Request, userId: string | null) {
 
   const denied = await checkAdminFeature(userId, "talk", false);
   if (denied) return denied;
+
+  const budget = await checkGlobalAiBudget("fish", userId, 1);
+  if (!budget.allowed) {
+    return aiBudgetExceededResponse();
+  }
 
   const result = await synthesizeSpeech({ characterId, text });
 

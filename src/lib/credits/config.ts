@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 23:31
+// Timestamp: 2026-12-01 15:40
 export type Plan =
   | "free"
   | "premium_m"
@@ -28,7 +28,7 @@ export function toDisplay(minor: number): number {
 export const SIGNUP_GRANT_MINOR = toMinor(50);
 
 export const PLAN_CONFIG: Record<Plan, PlanConfig> = {
-  free: { monthlyMinor: 0, source: "free" },
+  free: { monthlyMinor: toMinor(50), source: "free" },
   premium_m: { monthlyMinor: toMinor(500), source: "subscription" },
   premium_y: { monthlyMinor: toMinor(500), source: "subscription" },
   ultra_m: { monthlyMinor: toMinor(1000), source: "subscription" },

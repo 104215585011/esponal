@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:38
 import { checkAdminFeature } from "@/lib/admin-policy";
 import { withApiUsage } from "@/lib/api-usage";
 import { NextResponse } from "next/server";
@@ -7,6 +7,13 @@ import { ACTION_COST_MINOR } from "@/lib/credits/config";
 import { requireCredits } from "@/lib/credits/runtime";
 import { spendCredits } from "@/lib/credits/service";
 import { prisma } from "@/lib/prisma";
+import { checkRateLimit, getRetryAfterSec, talkLimiter } from "@/lib/ratelimit";
+import {
+  acquireUserAiLock,
+  aiBudgetExceededResponse,
+  aiBusyResponse,
+  checkGlobalAiBudget
+} from "@/lib/security/ai-guard";
 import { getTalkCharacterById } from "@/lib/talk/characters";
 import {
   buildInitialSessionTitle,
@@ -123,6 +130,34 @@ async function handleRequest(request: Request, userId: string | null) {
   if (!userId) {
     return jsonError(401, "UNAUTHORIZED", "登录后再来聊");
   }
+
+  const rateLimit = await checkRateLimit(talkLimiter, request, userId);
+  if (!rateLimit.allowed) {
+    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+    return NextResponse.json(
+      { error: { code: "RATE_LIMITED", message: "请求太频繁，请稍后再试" }, retryAfterSec },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+    );
+  }
+
+  const budget = await checkGlobalAiBudget("deepseek", userId, 1);
+  if (!budget.allowed) {
+    return aiBudgetExceededResponse();
+  }
+
+  const lock = await acquireUserAiLock(userId, "talk-voice", 65);
+  if (!lock.acquired) {
+    return aiBusyResponse();
+  }
+
+  try {
+    return await handleLockedVoiceRequest(request, userId);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function handleLockedVoiceRequest(request: Request, userId: string) {
 
   const parsed = await parseVoiceRequest(request);
   if ("error" in parsed) {

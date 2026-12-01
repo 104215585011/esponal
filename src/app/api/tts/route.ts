@@ -1,9 +1,10 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 15:30
 import { createHash } from "node:crypto";
 import { recordApiUsage, withApiUsage } from "@/lib/api-usage";
 import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
+import { getAuthedUserId, verifyBearerToken } from "@/lib/api-auth";
 import { getAuthOptions } from "@/lib/auth";
 import { ACTION_COST_MINOR } from "@/lib/credits/config";
 import { requireCredits } from "@/lib/credits/runtime";
@@ -32,9 +33,9 @@ function resolveVoiceForLang(rawLang: string | null): { langKey: string; voice: 
 const MAX_LEN = 200;
 const CACHE_TTL = 60 * 60 * 24 * 30;
 const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Origin": process.env.NEXTAUTH_URL?.trim() || "https://www.pcmuz.cn",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type"
+  "Access-Control-Allow-Headers": "Content-Type, Authorization"
 };
 
 function getSessionUserId(session: unknown): string | null {
@@ -66,9 +67,18 @@ export async function OPTIONS() {
 }
 
 export async function GET(request: Request) {
-  const session = await getServerSession(getAuthOptions()).catch(() => null);
-  const userId = getSessionUserId(session);
-  const rateLimit = await checkRateLimit(ttsLimiter, request, null);
+  const url = new URL(request.url);
+  const queryToken = url.searchParams.get("token")?.trim() ?? "";
+  const bearerUserId = (await getAuthedUserId(request)) ?? (queryToken ? await verifyBearerToken(queryToken) : null);
+  const session = bearerUserId ? null : await getServerSession(getAuthOptions()).catch(() => null);
+  const userId = bearerUserId ?? getSessionUserId(session);
+  if (!userId) {
+    return NextResponse.json(
+      { error: { code: "UNAUTHORIZED", message: creditsErrorMessage("UNAUTHORIZED") } },
+      { status: 401, headers: CORS_HEADERS }
+    );
+  }
+  const rateLimit = await checkRateLimit(ttsLimiter, request, userId);
 
   if (!rateLimit.allowed) {
     const retryAfterSec = getRetryAfterSec(rateLimit.reset);
@@ -81,7 +91,6 @@ export async function GET(request: Request) {
     );
   }
 
-  const url = new URL(request.url);
   const text = url.searchParams.get("text")?.trim() ?? "";
   const { langKey, voice } = resolveVoiceForLang(url.searchParams.get("lang"));
 
