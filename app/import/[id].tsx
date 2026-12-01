@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-15 15:25
+// Timestamp: 2026-12-02 04:58
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Directory, File, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";
@@ -16,10 +16,20 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { API_BASE, apiFetch, tokenStore } from "@/api/client";
+import { parseLocalDocumentViaServer } from "@/api/importAudio";
 import { translateParagraphs } from "@/api/lectura";
+import { useAuth } from "@/auth/AuthProvider";
 import { LookupSheet } from "@/components/LookupSheet";
 import { ParagraphBlock } from "@/components/ParagraphBlock";
 import { usePreferences } from "@/hooks/usePreferences";
+import {
+  getLocalLibraryItem,
+  isLocalImportId,
+  readCachedParsedLocalDoc,
+  updateLocalLibraryItem,
+  writeCachedParsedLocalDoc,
+  type LocalLibraryItem
+} from "@/lib/localLibrary";
 import { type LearningLanguage } from "@/lib/preferences";
 import { speakAuto, stopSpeaking } from "@/lib/speech";
 import { colors, radius, spacing } from "@/theme";
@@ -96,6 +106,7 @@ function normalizeDocLang(raw?: string, fallback: LearningLanguage = "es"): Lear
  */
 export default function ImportReaderScreen() {
   const router = useRouter();
+  const { user } = useAuth();
   const prefs = usePreferences();
   const params = useLocalSearchParams<{
     id: string;
@@ -106,6 +117,9 @@ export default function ImportReaderScreen() {
   }>();
 
   const id = typeof params.id === "string" ? params.id : "";
+  const isLocal = isLocalImportId(id);
+  const localItemRef = useRef<LocalLibraryItem | null>(null);
+  const localUserIdRef = useRef<string>(user?.id ?? "");
   const title = typeof params.title === "string" && params.title ? params.title : "导入文档";
   const kind = params.kind === "pdf" ? "pdf" : "epub";
   const docLang = normalizeDocLang(
@@ -153,6 +167,62 @@ export default function ImportReaderScreen() {
     setLoading(true);
     setError(null);
 
+    if (isLocal) {
+      void (async () => {
+        try {
+          const uid =
+            user?.id ||
+            (await tokenStore.getUser<{ id?: string }>().then((u) => u?.id ?? "")) ||
+            "";
+          localUserIdRef.current = uid;
+          const localItem = uid ? await getLocalLibraryItem(uid, id) : null;
+          if (cancelled) return;
+          if (!localItem) {
+            setError("本机未找到该文档文件");
+            return;
+          }
+          localItemRef.current = localItem;
+
+          if (kind === "epub") {
+            let parsed = await readCachedParsedLocalDoc<{ chapters: EpubChapter[]; unitCount: number }>(uid, id);
+            if (!parsed) {
+              parsed = await parseLocalDocumentViaServer<{ chapters: EpubChapter[]; unitCount: number }>(localItem);
+              await writeCachedParsedLocalDoc(uid, id, parsed);
+            }
+            if (cancelled) return;
+            const list = parsed.chapters ?? [];
+            setChapters(list);
+            setUnitCount(parsed.unitCount ?? list.length);
+            setUnitIndex((prev) =>
+              list.length > 0 ? Math.min(Math.max(0, prev), list.length - 1) : 0
+            );
+          } else {
+            let parsed = await readCachedParsedLocalDoc<{ pages: PdfPage[]; unitCount: number }>(uid, id);
+            if (!parsed) {
+              parsed = await parseLocalDocumentViaServer<{ pages: PdfPage[]; unitCount: number }>(localItem);
+              await writeCachedParsedLocalDoc(uid, id, parsed);
+            }
+            if (cancelled) return;
+            const list = parsed.pages ?? [];
+            setPdfPages(list);
+            setUnitCount(parsed.unitCount ?? list.length);
+            setUnitIndex((prev) =>
+              list.length > 0 ? Math.min(Math.max(0, prev), list.length - 1) : 0
+            );
+          }
+        } catch (e) {
+          if (!cancelled) {
+            setError(e instanceof Error ? e.message : "解析本机文档失败");
+          }
+        } finally {
+          if (!cancelled) setLoading(false);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+
     if (kind === "epub") {
       apiFetch<{ chapters: EpubChapter[]; unitCount: number }>(
         `/api/import/${encodeURIComponent(id)}/epub`
@@ -196,7 +266,7 @@ export default function ImportReaderScreen() {
     return () => {
       cancelled = true;
     };
-  }, [id, kind]);
+  }, [id, isLocal, kind, user?.id]);
 
   const totalUnits = kind === "epub" ? chapters.length : pdfPages.length;
 
@@ -239,6 +309,16 @@ export default function ImportReaderScreen() {
     async (nextIndex: number) => {
       if (!id) return;
       const lastPosition = kind === "epub" ? `epub:${nextIndex}:0` : `pdf:${nextIndex + 1}`;
+      if (isLocal) {
+        const uid = localUserIdRef.current || user?.id || "";
+        if (uid) {
+          await updateLocalLibraryItem(uid, id, {
+            lastPosition,
+            unitCount: unitCount || totalUnits
+          }).catch(() => undefined);
+        }
+        return;
+      }
       try {
         await apiFetch(`/api/import/${encodeURIComponent(id)}/progress`, {
           method: "POST",
@@ -251,7 +331,7 @@ export default function ImportReaderScreen() {
         // ignore progress sync error
       }
     },
-    [id, kind, unitCount, totalUnits]
+    [id, isLocal, kind, unitCount, totalUnits, user?.id]
   );
 
   const goToUnit = useCallback(
@@ -272,6 +352,17 @@ export default function ImportReaderScreen() {
     setOpeningPdf(true);
     setError(null);
     try {
+      if (isLocal && localItemRef.current?.localUri) {
+        if (!(await Sharing.isAvailableAsync())) {
+          Alert.alert("提示", "当前设备不支持调用外部阅读器");
+          return;
+        }
+        await Sharing.shareAsync(localItemRef.current.localUri, {
+          mimeType: "application/pdf",
+          dialogTitle: title
+        });
+        return;
+      }
       const token = await tokenStore.getAccess();
       if (!token) {
         Alert.alert("提示", "请先登录后再打开原版 PDF");

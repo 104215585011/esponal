@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-01 08:38
+// Timestamp: 2026-12-02 04:58
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
@@ -19,17 +19,28 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
+import { tokenStore } from "@/api/client";
 import {
   fetchAudioDetail,
   generateAudioSubtitlesWindow,
+  generateLocalAudioSubtitles,
+  parseRawSubtitleTextLocal,
   putAudioSubtitles,
   resolvePlaybackSource,
   saveAudioProgress,
   type AudioCue,
   type AudioSiblingTrack
 } from "@/api/importAudio";
+import { useAuth } from "@/auth/AuthProvider";
 import { LookupSheet } from "@/components/LookupSheet";
 import { usePreferences } from "@/hooks/usePreferences";
+import {
+  getLocalLibraryItem,
+  isLocalImportId,
+  listLocalAudioSiblings,
+  updateLocalLibraryItem,
+  type LocalLibraryItem
+} from "@/lib/localLibrary";
 import {
   getPreferences,
   normalizeSupportedLang,
@@ -69,6 +80,7 @@ function cleanWordToken(token: string) {
  */
 export default function ImportedAudioPlayerScreen() {
   const router = useRouter();
+  const { user } = useAuth();
   const prefs = usePreferences();
   const params = useLocalSearchParams<{
     id?: string;
@@ -77,7 +89,11 @@ export default function ImportedAudioPlayerScreen() {
     autoPlay?: string;
   }>();
   const id = typeof params.id === "string" ? params.id : "";
+  const isLocal = isLocalImportId(id);
   const shouldAutoPlay = params.autoPlay === "1";
+
+  const localItemRef = useRef<LocalLibraryItem | null>(null);
+  const localUserIdRef = useRef<string>(user?.id ?? "");
 
   const player = useAudioPlayer(null);
   const status = useAudioPlayerStatus(player);
@@ -157,6 +173,23 @@ export default function ImportedAudioPlayerScreen() {
   }, []);
 
   // Load audio metadata, persisted transcript & audio stream source
+  const persistProgress = useCallback(
+    async (sec: number, dur?: number) => {
+      if (!id) return;
+      if (isLocal) {
+        const uid = localUserIdRef.current || user?.id || "";
+        if (!uid) return;
+        await updateLocalLibraryItem(uid, id, {
+          lastPosition: `audio:${Math.max(0, Math.floor(sec))}`,
+          ...(dur && dur > 0 ? { durationSec: Math.round(dur) } : {})
+        }).catch(() => undefined);
+        return;
+      }
+      await saveAudioProgress(id, sec, dur).catch(() => undefined);
+    },
+    [id, isLocal, user?.id]
+  );
+
   useEffect(() => {
     if (!id) return;
     let cancelled = false;
@@ -165,6 +198,7 @@ export default function ImportedAudioPlayerScreen() {
     didAutoAdvanceRef.current = false;
     autoGenTriggeredForIdRef.current = null;
     abortGenRef.current = true;
+    localItemRef.current = null;
     setSourceReadyId(null);
     setLoading(true);
     setError("");
@@ -175,6 +209,45 @@ export default function ImportedAudioPlayerScreen() {
 
     void (async () => {
       try {
+        if (isLocal) {
+          const uid =
+            user?.id ||
+            (await tokenStore.getUser<{ id?: string }>().then((u) => u?.id ?? "")) ||
+            "";
+          localUserIdRef.current = uid;
+          const localItem = uid ? await getLocalLibraryItem(uid, id) : null;
+          if (cancelled) return;
+          if (!localItem) {
+            setError("本机未找到该音频文件");
+            return;
+          }
+          localItemRef.current = localItem;
+          setTitle(localItem.title || "音频精听");
+          setFolder(localItem.folder ?? null);
+          setLanguage(normalizeSupportedLang(localItem.language) ?? getPreferences().learningLang);
+          setInitialDurationSec(localItem.durationSec ?? 0);
+          setCues(Array.isArray(localItem.transcript) ? localItem.transcript : []);
+          const localSibs = await listLocalAudioSiblings(uid, localItem.folder ?? null);
+          if (cancelled) return;
+          setSiblings(
+            localSibs.map((s) => ({
+              id: s.id,
+              title: s.title,
+              folder: s.folder,
+              durationSec: s.durationSec,
+              unitCount: s.unitCount,
+              lastPosition: s.lastPosition,
+              language: s.language
+            }))
+          );
+          const saved = parseSavedAudioSec(localItem.lastPosition);
+          setSavedSec(saved);
+          lastSavedSecRef.current = saved;
+          player.replace({ uri: localItem.localUri });
+          setSourceReadyId(id);
+          return;
+        }
+
         const detail = await fetchAudioDetail(id);
         if (cancelled) return;
         const doc = detail.document;
@@ -213,7 +286,7 @@ export default function ImportedAudioPlayerScreen() {
         // ignore unmount pause error
       }
     };
-  }, [id, player]);
+  }, [id, isLocal, player, user?.id]);
 
   // Auto-resume saved position (and auto-play when advancing from previous track) once loaded
   useEffect(() => {
@@ -233,9 +306,9 @@ export default function ImportedAudioPlayerScreen() {
       }
     }
     if (status.duration && status.duration > 0 && !initialDurationSec) {
-      void saveAudioProgress(id, savedSec, status.duration);
+      void persistProgress(savedSec, status.duration);
     }
-  }, [sourceReadyId, id, status.isLoaded, status.duration, savedSec, initialDurationSec, shouldAutoPlay, player]);
+  }, [sourceReadyId, id, status.isLoaded, status.duration, savedSec, initialDurationSec, shouldAutoPlay, player, persistProgress]);
 
   // Track whether current audio has actually played (guards against stale status on track switch)
   useEffect(() => {
@@ -281,9 +354,9 @@ export default function ImportedAudioPlayerScreen() {
     }
     if (isPlaying && Math.abs(Math.floor(t) - lastSavedSecRef.current) >= 6) {
       lastSavedSecRef.current = Math.floor(t);
-      void saveAudioProgress(id, t, duration > 0 ? duration : undefined).catch(() => undefined);
+      void persistProgress(t, duration > 0 ? duration : undefined);
     }
-  }, [sourceReadyId, status.currentTime, status.didJustFinish, isPlaying, loopActive, loopIndex, cues, id, duration, rate, player]);
+  }, [sourceReadyId, status.currentTime, status.didJustFinish, isPlaying, loopActive, loopIndex, cues, id, duration, rate, player, persistProgress]);
 
   // Gently follow active cue
   useEffect(() => {
@@ -302,9 +375,7 @@ export default function ImportedAudioPlayerScreen() {
   const togglePlay = useCallback(() => {
     if (isPlaying) {
       player.pause();
-      void saveAudioProgress(id, status.currentTime ?? 0, duration > 0 ? duration : undefined).catch(
-        () => undefined
-      );
+      void persistProgress(status.currentTime ?? 0, duration > 0 ? duration : undefined);
     } else {
       const atEnd =
         Boolean(status.didJustFinish) ||
@@ -394,6 +465,30 @@ export default function ImportedAudioPlayerScreen() {
       let startSec = 0;
 
       try {
+        if (isLocal) {
+          const localItem = localItemRef.current;
+          if (!localItem) {
+            setGenError("本机音频未就绪，请返回重试。");
+            return;
+          }
+          setGenProgress("正在临时上传音频并高精度识别（不占云端空间）…");
+          const res = await generateLocalAudioSubtitles(localItem, totalSec || undefined);
+          if (Array.isArray(res.cues) && res.cues.length > 0) {
+            setCues(res.cues);
+            const uid = localUserIdRef.current || user?.id || "";
+            if (uid) {
+              await updateLocalLibraryItem(uid, id, {
+                transcript: res.cues,
+                unitCount: res.cues.length,
+                ...(res.durationSec && res.durationSec > 0 ? { durationSec: Math.round(res.durationSec) } : {})
+              });
+            }
+          } else {
+            setGenError("未识别出有效字幕内容。");
+          }
+          return;
+        }
+
         while (!abortGenRef.current) {
           setGenProgress(
             startSec === 0
@@ -424,7 +519,7 @@ export default function ImportedAudioPlayerScreen() {
         setGenProgress("");
       }
     },
-    [duration, generating, id]
+    [duration, generating, id, isLocal, user?.id]
   );
 
   const pickLocalSubtitleFile = useCallback(async () => {
@@ -448,6 +543,24 @@ export default function ImportedAudioPlayerScreen() {
     }
     setSavingImport(true);
     try {
+      if (isLocal) {
+        const parsed = parseRawSubtitleTextLocal(importText, duration > 0 ? Math.round(duration) : undefined);
+        if (parsed.length === 0) {
+          Alert.alert("解析失败", "未识别出有效字幕内容，请检查格式。");
+          return;
+        }
+        setCues(parsed);
+        const uid = localUserIdRef.current || user?.id || "";
+        if (uid) {
+          await updateLocalLibraryItem(uid, id, {
+            transcript: parsed,
+            unitCount: parsed.length
+          });
+        }
+        setImportOpen(false);
+        setImportText("");
+        return;
+      }
       const res = await putAudioSubtitles(id, {
         rawText: importText,
         durationSec: duration > 0 ? Math.round(duration) : undefined,

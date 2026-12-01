@@ -1,32 +1,42 @@
-// Timestamp: 2026-11-30 21:29
+// Timestamp: 2026-12-02 04:55
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as DocumentPicker from "expo-document-picker";
-import { File } from "expo-file-system";
 import {
   ActivityIndicator,
   Alert,
-  Modal,
-  Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  Pressable,
   View
 } from "react-native";
 import { useRouter } from "expo-router";
 
-import { apiFetch } from "@/api/client";
-import { isSupportedAudioAsset, uploadAudioFileToCos } from "@/api/importAudio";
+import { apiFetch, tokenStore } from "@/api/client";
+import {
+  downloadCloudFileToTemp,
+  fetchAudioDetail,
+  uploadLocalItemToCloud,
+  type StorageQuotaSummary
+} from "@/api/importAudio";
+import { useAuth } from "@/auth/AuthProvider";
 import { AppIcon } from "@/components/AppIcon";
 import { usePreferences } from "@/hooks/usePreferences";
-import { getPreferences, LEARNING_LANGUAGE_OPTIONS } from "@/lib/preferences";
+import {
+  deleteLocalLibraryItem,
+  importSingleLevelFolderToLocalLibrary,
+  inferLocalImportKind,
+  listLocalLibraryItems,
+  savePickedFileToLocalLibrary,
+  type LocalLibraryItem
+} from "@/lib/localLibrary";
+import { getPreferences } from "@/lib/preferences";
 import { colors, radius, spacing } from "@/theme";
 
-const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
-const MAX_JSON_FALLBACK_BYTES = Math.floor(2.8 * 1024 * 1024);
-const ALBUM_COLLAPSE_THRESHOLD = 6;
-const ALBUM_PAGE_SIZE = 18;
+const FOLDER_PAGE_SIZE = 24;
+const ROOT_FOLDER_KEY = "__root__";
 
 export type ImportedDoc = {
   id: string;
@@ -39,15 +49,36 @@ export type ImportedDoc = {
   unitCount: number;
   lastPosition: string;
   folder?: string | null;
+  mimeType?: string | null;
   durationSec?: number | null;
   updatedAt?: string;
 };
 
-type ShelfScope = "all" | "current";
+type UnifiedEntry =
+  | { source: "cloud"; doc: ImportedDoc }
+  | { source: "local"; item: LocalLibraryItem };
 
-function formatFileSize(bytes?: number) {
-  if (!bytes || bytes <= 0) return "";
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+type FolderGroup = {
+  key: string;
+  folderName: string | null;
+  displayName: string;
+  items: UnifiedEntry[];
+  docCount: number;
+  audioCount: number;
+  localCount: number;
+  cloudCount: number;
+  totalBytes: number;
+};
+
+function formatFileSize(bytes?: number | null) {
+  if (bytes == null) return "不限";
+  if (bytes <= 0) return "0 MB";
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
@@ -58,989 +89,1172 @@ function formatClock(seconds?: number | null) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function getLangLabel(code?: string) {
-  const found = LEARNING_LANGUAGE_OPTIONS.find((item) => item.value === code);
-  return found?.shortLabel ?? "西语";
+function entryId(entry: UnifiedEntry): string {
+  return entry.source === "cloud" ? `cloud:${entry.doc.id}` : `local:${entry.item.id}`;
 }
 
-function formatProgressLabel(doc: ImportedDoc) {
-  const pos = doc.lastPosition || "";
-  if (doc.kind === "audio") {
-    const m = pos.match(/^audio:(\d+(?:\.\d+)?)$/);
-    const heard = m ? formatClock(Number(m[1])) : "";
-    const subTag = doc.unitCount > 0 ? `字幕 ${doc.unitCount} 句` : "待生成字幕";
-    return heard ? `听到 ${heard} · ${subTag}` : `点开精听 · ${subTag}`;
+function entryKind(entry: UnifiedEntry): "pdf" | "epub" | "audio" {
+  return entry.source === "cloud" ? entry.doc.kind : entry.item.kind;
+}
+
+function entryTitle(entry: UnifiedEntry): string {
+  return entry.source === "cloud" ? entry.doc.title : entry.item.title;
+}
+
+function entrySize(entry: UnifiedEntry): number {
+  return entry.source === "cloud" ? (entry.doc.sizeBytes ?? 0) : entry.item.sizeBytes;
+}
+
+function entryFolder(entry: UnifiedEntry): string | null {
+  const f = entry.source === "cloud" ? entry.doc.folder : entry.item.folder;
+  return f?.trim() || null;
+}
+
+function formatEntryMeta(entry: UnifiedEntry): string {
+  const kind = entryKind(entry);
+  const size = formatFileSize(entrySize(entry));
+  const unitCount = entry.source === "cloud" ? entry.doc.unitCount : entry.item.unitCount;
+  const lastPos = entry.source === "cloud" ? entry.doc.lastPosition : entry.item.lastPosition;
+  const dur = entry.source === "cloud" ? entry.doc.durationSec : entry.item.durationSec;
+
+  if (kind === "audio") {
+    const durStr = formatClock(dur);
+    const m = /^audio:(\d+(?:\.\d+)?)$/.exec(lastPos || "");
+    const heard = m ? `听到 ${formatClock(Number(m[1]))}` : "";
+    const sub = unitCount > 0 ? `${unitCount} 句字幕` : "未生成字幕";
+    return [size, durStr, heard || sub].filter(Boolean).join(" · ");
   }
-  if (!pos) return doc.unitCount > 0 ? "尚未开始" : "点开阅读";
-  if (doc.kind === "epub") {
-    const match = pos.match(/^epub:(\d+)/);
-    if (match) {
-      const chap = Number(match[1]) + 1;
-      const pct = doc.unitCount > 0 ? Math.min(100, Math.round((chap / doc.unitCount) * 100)) : 0;
-      return doc.unitCount > 0 ? `第 ${chap}/${doc.unitCount} 章 · ${pct}%` : `第 ${chap} 章`;
-    }
+
+  if (kind === "epub") {
+    const m = /^epub:(\d+)/.exec(lastPos || "");
+    const pos = m ? `第 ${Number(m[1]) + 1} 章` : "点开阅读";
+    return [size, pos].filter(Boolean).join(" · ");
   }
-  if (doc.kind === "pdf") {
-    const match = pos.match(/^pdf:(\d+)/);
-    if (match) {
-      const pg = Number(match[1]);
-      const pct = doc.unitCount > 0 ? Math.min(100, Math.round((pg / doc.unitCount) * 100)) : 0;
-      return doc.unitCount > 0 ? `第 ${pg}/${doc.unitCount} 页 · ${pct}%` : `第 ${pg} 页`;
-    }
-  }
-  return pos;
+
+  const m = /^pdf:(\d+)/.exec(lastPos || "");
+  const pos = m ? `第 ${Number(m[1])} 页` : "点开阅读";
+  return [size, pos].filter(Boolean).join(" · ");
 }
 
 /**
- * 导入书架与音频精听列表（EPUB / PDF / 本地教材音频）：
- * 与 Web 端实时同步，支持批量直传音频到 COS 并按教材/专辑分组展示。
+ * 统一文件夹书架（本机优先 + 可选云端同步）：
+ * - 导入文件与单级文件夹默认保存到手机本机 Paths.document（不占云端空间）
+ * - 顶部直观展示云端免费/会员空间（300M / 2G / 5G）与本机存储占用
+ * - 文件夹内混合阅览 PDF / EPUB 文档与音频精听
+ * - 任意文件/文件夹支持一键「加入云端」或「移出云端（保留本机）」
  */
 export function ImportShelfPanel() {
   const router = useRouter();
+  const { user } = useAuth();
   const prefs = usePreferences();
-  const [scope, setScope] = useState<ShelfScope>("all");
-  const [docs, setDocs] = useState<ImportedDoc[]>([]);
+
+  const [resolvedUserId, setResolvedUserId] = useState<string>(user?.id ?? "");
+  const [cloudDocs, setCloudDocs] = useState<ImportedDoc[]>([]);
+  const [localItems, setLocalItems] = useState<LocalLibraryItem[]>([]);
+  const [quota, setQuota] = useState<StorageQuotaSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [audioUploadingLabel, setAudioUploadingLabel] = useState("");
-  const [albumModalOpen, setAlbumModalOpen] = useState(false);
-  const [albumDraft, setAlbumDraft] = useState("");
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [importingLabel, setImportingLabel] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [activeFolderKey, setActiveFolderKey] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [visibleCount, setVisibleCount] = useState(FOLDER_PAGE_SIZE);
   const [error, setError] = useState("");
-  const [expandedAlbums, setExpandedAlbums] = useState<Record<string, boolean>>({});
-  const [albumQueries, setAlbumQueries] = useState<Record<string, string>>({});
-  const [albumVisibleCounts, setAlbumVisibleCounts] = useState<Record<string, number>>({});
-
-  const isAlbumExpanded = useCallback(
-    (folderName: string, count: number) => {
-      if (folderName in expandedAlbums) return expandedAlbums[folderName];
-      return count <= ALBUM_COLLAPSE_THRESHOLD;
-    },
-    [expandedAlbums]
-  );
-
-  const toggleAlbumExpanded = useCallback((folderName: string, count: number) => {
-    setExpandedAlbums((prev) => {
-      const current = folderName in prev ? prev[folderName] : count <= ALBUM_COLLAPSE_THRESHOLD;
-      return { ...prev, [folderName]: !current };
-    });
-  }, []);
-
-  const activeLangLabel = useMemo(
-    () => getLangLabel(prefs.learningLang),
-    [prefs.learningLang]
-  );
-
-  const audioAlbums = useMemo(() => {
-    const audios = docs.filter((d) => d.kind === "audio" && d.status === "ready");
-    const map = new Map<string, ImportedDoc[]>();
-    for (const doc of audios) {
-      const key = doc.folder?.trim() || "单条音频";
-      const list = map.get(key) ?? [];
-      list.push(doc);
-      map.set(key, list);
-    }
-    return Array.from(map.entries()).map(([folderName, items]) => ({
-      folderName,
-      items: [...items].sort((a, b) => a.title.localeCompare(b.title, "zh-CN", { numeric: true }))
-    }));
-  }, [docs]);
-
-  const bookDocs = useMemo(
-    () => docs.filter((d) => d.kind !== "audio"),
-    [docs]
-  );
-
-  const load = useCallback(async (isRefresh = false, targetScope: ShelfScope = scope) => {
-    if (isRefresh) setRefreshing(true);
-    else setLoading(true);
-    setError("");
-    try {
-      const qs = targetScope === "all" ? "?all=1" : "";
-      const res = await apiFetch<{ documents: ImportedDoc[] }>(`/api/import/documents${qs}`);
-      setDocs(res.documents ?? []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "加载书架失败");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [scope]);
 
   useEffect(() => {
-    void load(false, scope);
-  }, [load, scope, prefs.learningLang]);
+    if (user?.id) {
+      setResolvedUserId(user.id);
+      return;
+    }
+    void tokenStore.getUser<{ id?: string }>().then((cached) => {
+      if (cached?.id) setResolvedUserId(cached.id);
+    });
+  }, [user?.id]);
 
-  const handleImportBook = useCallback(async () => {
-    if (uploading) return;
+  const loadAll = useCallback(
+    async (isRefresh = false) => {
+      if (isRefresh) setRefreshing(true);
+      else setLoading(true);
+      setError("");
+
+      const uid =
+        resolvedUserId ||
+        user?.id ||
+        (await tokenStore.getUser<{ id?: string }>().then((u) => u?.id ?? ""));
+      if (uid && uid !== resolvedUserId) setResolvedUserId(uid);
+
+      try {
+        const [cloudRes, localList] = await Promise.all([
+          apiFetch<{ documents?: ImportedDoc[]; storageQuota?: StorageQuotaSummary }>(
+            "/api/import/documents?all=1"
+          ).catch((e) => {
+            setError(e instanceof Error ? e.message : "加载云端书架失败");
+            return null;
+          }),
+          uid ? listLocalLibraryItems(uid).catch(() => []) : Promise.resolve([])
+        ]);
+
+        if (cloudRes) {
+          setCloudDocs((cloudRes.documents ?? []).filter((d) => d.status !== "failed"));
+          if (cloudRes.storageQuota) setQuota(cloudRes.storageQuota);
+        }
+        setLocalItems(localList);
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [resolvedUserId, user?.id]
+  );
+
+  useEffect(() => {
+    void loadAll(false);
+  }, [loadAll]);
+
+  const localTotalBytes = useMemo(
+    () => localItems.reduce((sum, item) => sum + item.sizeBytes, 0),
+    [localItems]
+  );
+
+  const folderGroups = useMemo<FolderGroup[]>(() => {
+    const unified: UnifiedEntry[] = [
+      ...cloudDocs.map((doc) => ({ source: "cloud" as const, doc })),
+      ...localItems.map((item) => ({ source: "local" as const, item }))
+    ];
+
+    const map = new Map<string, UnifiedEntry[]>();
+    for (const entry of unified) {
+      const folder = entryFolder(entry);
+      const key = folder || ROOT_FOLDER_KEY;
+      const list = map.get(key) ?? [];
+      list.push(entry);
+      map.set(key, list);
+    }
+
+    const groups: FolderGroup[] = [];
+    for (const [key, list] of map.entries()) {
+      const sorted = [...list].sort((a, b) =>
+        entryTitle(a).localeCompare(entryTitle(b), "zh-CN", { numeric: true })
+      );
+      const folderName = key === ROOT_FOLDER_KEY ? null : key;
+      groups.push({
+        key,
+        folderName,
+        displayName: folderName || "未分类文件",
+        items: sorted,
+        docCount: sorted.filter((e) => entryKind(e) !== "audio").length,
+        audioCount: sorted.filter((e) => entryKind(e) === "audio").length,
+        localCount: sorted.filter((e) => e.source === "local").length,
+        cloudCount: sorted.filter((e) => e.source === "cloud").length,
+        totalBytes: sorted.reduce((sum, e) => sum + entrySize(e), 0)
+      });
+    }
+
+    return groups.sort((a, b) => {
+      if (a.key === ROOT_FOLDER_KEY && b.key !== ROOT_FOLDER_KEY) return 1;
+      if (b.key === ROOT_FOLDER_KEY && a.key !== ROOT_FOLDER_KEY) return -1;
+      return a.displayName.localeCompare(b.displayName, "zh-CN", { numeric: true });
+    });
+  }, [cloudDocs, localItems]);
+
+  const activeGroup = useMemo(
+    () => folderGroups.find((g) => g.key === activeFolderKey) ?? null,
+    [folderGroups, activeFolderKey]
+  );
+
+  const filteredItems = useMemo(() => {
+    if (!activeGroup) return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return activeGroup.items;
+    return activeGroup.items.filter((e) => entryTitle(e).toLowerCase().includes(q));
+  }, [activeGroup, searchQuery]);
+
+  const activeDocs = useMemo(
+    () => filteredItems.filter((e) => entryKind(e) !== "audio"),
+    [filteredItems]
+  );
+  const activeAudios = useMemo(
+    () => filteredItems.filter((e) => entryKind(e) === "audio"),
+    [filteredItems]
+  );
+
+  const handleImportLocalFiles = useCallback(async () => {
+    if (!resolvedUserId || importingLabel) return;
     try {
       const picked = await DocumentPicker.getDocumentAsync({
-        type: ["application/pdf", "application/epub+zip", "*/*"],
+        type: ["application/pdf", "application/epub+zip", "audio/*", "*/*"],
+        multiple: true,
         copyToCacheDirectory: true
       });
-      if (picked.canceled || !picked.assets?.[0]) return;
+      if (picked.canceled || !picked.assets?.length) return;
 
-      const asset = picked.assets[0];
-      const rawName = (asset.name || "").trim();
-      const lowerName = rawName.toLowerCase();
-      const rawMime = (asset.mimeType || "").toLowerCase();
-      const isEpub = lowerName.endsWith(".epub") || rawMime.includes("epub");
-      const isPdf = lowerName.endsWith(".pdf") || rawMime.includes("pdf");
+      const lang = getPreferences().learningLang;
+      const targetFolder = activeGroup?.folderName ?? null;
+      let savedCount = 0;
+      let skipped = 0;
 
-      if (!isEpub && !isPdf) {
-        Alert.alert("格式不支持", "目前书籍入口支持 .epub 或 .pdf；音频请点下方「导入音频精听」。");
-        return;
-      }
-
-      if (typeof asset.size === "number" && asset.size > MAX_UPLOAD_BYTES) {
-        Alert.alert(
-          "文件过大",
-          "手机端书籍支持 4MB 以内的 EPUB 或 PDF，更大的书籍可在网页端 www.pcmuz.cn/import 导入。"
-        );
-        return;
-      }
-
-      setUploading(true);
-      const mimeType = isEpub ? "application/epub+zip" : "application/pdf";
-      const safeAsciiName = isEpub ? "upload.epub" : "upload.pdf";
-      const docTitle = rawName.replace(/\.[^.]+$/, "").trim() || "Imported document";
-      const language = getPreferences().learningLang;
-
-      const form = new FormData();
-      form.append("file", {
-        uri: asset.uri,
-        name: safeAsciiName,
-        type: mimeType
-      } as unknown as Blob);
-      form.append("title", docTitle);
-      form.append("language", language);
-
-      let res: { document?: ImportedDoc };
-      try {
-        res = await apiFetch<{ document?: ImportedDoc }>("/api/import/upload", {
-          method: "POST",
-          body: form
-        });
-      } catch (multipartError) {
-        const tooBigForJson =
-          typeof asset.size === "number" && asset.size > MAX_JSON_FALLBACK_BYTES;
-        if (tooBigForJson) {
-          throw multipartError;
+      for (let i = 0; i < picked.assets.length; i += 1) {
+        const asset = picked.assets[i];
+        const kind = inferLocalImportKind(asset.name, asset.mimeType);
+        if (!kind) {
+          skipped += 1;
+          continue;
         }
-        const fileBase64 = await new File(asset.uri).base64();
-        res = await apiFetch<{ document?: ImportedDoc }>("/api/import/upload", {
-          method: "POST",
-          body: JSON.stringify({
-            fileBase64,
-            filename: safeAsciiName,
-            mimeType,
-            title: docTitle,
-            language
-          })
+        setImportingLabel(`正在保存到本机 ${i + 1}/${picked.assets.length} · ${asset.name}`);
+        await savePickedFileToLocalLibrary({
+          userId: resolvedUserId,
+          sourceUri: asset.uri,
+          filename: asset.name,
+          mimeType: asset.mimeType,
+          sizeBytes: asset.size,
+          kind,
+          folder: targetFolder,
+          language: lang
         });
+        savedCount += 1;
       }
 
-      if (res.document) {
-        setDocs((prev) => [res.document!, ...prev]);
+      await loadAll(true);
+      if (savedCount === 0) {
+        Alert.alert("未找到支持的文件", "仅支持 PDF、EPUB 与常见音频（MP3/M4A/WAV/OGG）。");
       } else {
-        await load(true, scope);
+        Alert.alert(
+          "已保存到本机",
+          `成功导入 ${savedCount} 个文件到本机书架（不占云端空间）${skipped > 0 ? `，已跳过 ${skipped} 个不支持格式` : ""}。需要跨设备同步时可随时点「加入云端」。`
+        );
       }
     } catch (e) {
-      Alert.alert("导入失败", e instanceof Error ? e.message : "请稍后再试");
+      Alert.alert("导入失败", e instanceof Error ? e.message : "请重试");
     } finally {
-      setUploading(false);
+      setImportingLabel("");
     }
-  }, [uploading, load, scope]);
+  }, [activeGroup?.folderName, importingLabel, loadAll, resolvedUserId]);
 
-  const handlePickAndUploadAudio = useCallback(
-    async (folderName: string) => {
-      if (uploading) return;
-      setAlbumModalOpen(false);
-      try {
-        const picked = await DocumentPicker.getDocumentAsync({
-          type: ["audio/*", "*/*"],
-          multiple: true,
-          copyToCacheDirectory: true
-        });
-        if (picked.canceled || !picked.assets?.length) return;
+  const handleImportSingleLevelFolder = useCallback(async () => {
+    if (!resolvedUserId || importingLabel) return;
+    setImportingLabel("请选择文件夹…");
+    try {
+      const res = await importSingleLevelFolderToLocalLibrary({
+        userId: resolvedUserId,
+        language: getPreferences().learningLang,
+        onProgress: (label) => setImportingLabel(label)
+      });
+      if (res.canceled) return;
 
-        const audioAssets = picked.assets.filter((a) =>
-          isSupportedAudioAsset(a.name || "", a.mimeType)
+      await loadAll(true);
+      if (res.imported.length === 0) {
+        Alert.alert(
+          "文件夹内无可导入文件",
+          `未发现 PDF / EPUB / 音频文件${res.skippedSubDirs > 0 ? `（已按规则忽略 ${res.skippedSubDirs} 个内部子文件夹）` : ""}。`
         );
-        if (audioAssets.length === 0) {
-          Alert.alert("格式不支持", "请选择 MP3 / M4A / WAV / OGG / AAC 音频文件。");
-          return;
-        }
+        return;
+      }
 
-        setUploading(true);
-        const language = getPreferences().learningLang;
-        const added: ImportedDoc[] = [];
-        let failed = 0;
+      if (res.folderName) {
+        setActiveFolderKey(res.folderName);
+      }
+      const hints: string[] = [];
+      if (res.skippedSubDirs > 0) hints.push(`已忽略 ${res.skippedSubDirs} 个子文件夹`);
+      if (res.skippedUnsupported > 0) hints.push(`已跳过 ${res.skippedUnsupported} 个其他格式`);
 
-        for (let i = 0; i < audioAssets.length; i += 1) {
-          const asset = audioAssets[i];
-          setAudioUploadingLabel(`正在上传音频 ${i + 1}/${audioAssets.length}…`);
-          try {
-            const created = await uploadAudioFileToCos({
-              uri: asset.uri,
-              name: asset.name || `audio-${i + 1}.mp3`,
-              mimeType: asset.mimeType,
-              size: asset.size,
-              folder: folderName.trim() || undefined,
-              language
-            });
-            added.push(created as ImportedDoc);
-          } catch {
-            failed += 1;
-          }
-        }
+      Alert.alert(
+        "文件夹导入成功",
+        `已将「${res.folderName}」中 ${res.imported.length} 个文件保存到本机（不占云端空间）${hints.length ? `。${hints.join("，")}` : ""}。`
+      );
+    } catch (e) {
+      Alert.alert("导入文件夹失败", e instanceof Error ? e.message : "请重试");
+    } finally {
+      setImportingLabel("");
+    }
+  }, [importingLabel, loadAll, resolvedUserId]);
 
-        if (added.length > 0) {
-          setDocs((prev) => [...added, ...prev]);
-          setAlbumDraft("");
-        }
-        if (failed > 0) {
-          Alert.alert(
-            "部分上传失败",
-            `成功导入 ${added.length} 条音频，${failed} 条失败，请检查网络后重试。`
-          );
-        }
+  const handleSyncLocalToCloud = useCallback(
+    async (item: LocalLibraryItem) => {
+      if (!resolvedUserId || busyId) return;
+      setBusyId(`local:${item.id}`);
+      try {
+        await uploadLocalItemToCloud(item);
+        await deleteLocalLibraryItem(resolvedUserId, item.id);
+        await loadAll(true);
+        Alert.alert("已加入云端", `「${item.title}」已上传到云端，可在多设备同步。`);
       } catch (e) {
-        Alert.alert("导入失败", e instanceof Error ? e.message : "请稍后再试");
+        Alert.alert("上传云端失败", e instanceof Error ? e.message : "请检查网络或云端剩余空间");
       } finally {
-        setUploading(false);
-        setAudioUploadingLabel("");
+        setBusyId(null);
       }
     },
-    [uploading]
+    [busyId, loadAll, resolvedUserId]
   );
 
-  const confirmDelete = useCallback((doc: ImportedDoc) => {
-    Alert.alert("移除内容", `确定从导入库移除《${doc.title}》吗？`, [
-      { text: "取消", style: "cancel" },
-      {
-        text: "移除",
-        style: "destructive",
-        onPress: () => {
-          void (async () => {
-            setDeletingId(doc.id);
-            try {
-              await apiFetch<{ deleted: boolean }>(
-                `/api/import/${encodeURIComponent(doc.id)}`,
-                { method: "DELETE" }
-              );
-              setDocs((prev) => prev.filter((item) => item.id !== doc.id));
-            } catch (e) {
-              Alert.alert("删除失败", e instanceof Error ? e.message : "请稍后再试");
-            } finally {
-              setDeletingId(null);
-            }
-          })();
-        }
-      }
-    ]);
-  }, []);
-
-  const handleOpenDoc = useCallback(
-    (doc: ImportedDoc) => {
-      if (doc.status !== "ready") {
-        Alert.alert(
-          "文件未就绪",
-          doc.failReason || "该文件未上传完成或解析失败，请删除后重新导入。"
-        );
-        return;
-      }
-      if (doc.kind === "audio") {
-        router.push({
-          pathname: "/import/audio",
-          params: {
-            id: doc.id,
-            title: doc.title,
-            language: doc.language ?? prefs.learningLang
+  const handleMoveCloudToLocal = useCallback(
+    async (doc: ImportedDoc) => {
+      if (!resolvedUserId || busyId) return;
+      setBusyId(`cloud:${doc.id}`);
+      try {
+        const tempUri = await downloadCloudFileToTemp(doc.id, doc.kind, doc.mimeType);
+        let transcript: LocalLibraryItem["transcript"] = null;
+        if (doc.kind === "audio") {
+          const detail = await fetchAudioDetail(doc.id).catch(() => null);
+          if (Array.isArray(detail?.document?.transcript)) {
+            transcript = detail.document.transcript;
           }
-        } as never);
-        return;
-      }
-      router.push({
-        pathname: "/import/[id]",
-        params: {
-          id: doc.id,
+        }
+        const ext = doc.kind === "pdf" ? ".pdf" : doc.kind === "epub" ? ".epub" : ".mp3";
+        await savePickedFileToLocalLibrary({
+          userId: resolvedUserId,
+          sourceUri: tempUri,
+          filename: `${doc.title}${ext}`,
           title: doc.title,
           kind: doc.kind,
-          language: doc.language ?? prefs.learningLang,
-          lastPosition: doc.lastPosition ?? ""
-        }
-      } as never);
+          folder: doc.folder ?? null,
+          language: (doc.language as LocalLibraryItem["language"]) || prefs.learningLang,
+          sizeBytes: doc.sizeBytes,
+          durationSec: doc.durationSec,
+          unitCount: doc.unitCount,
+          lastPosition: doc.lastPosition,
+          transcript
+        });
+        await apiFetch(`/api/import/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
+        await loadAll(true);
+        Alert.alert(
+          "已移出云端",
+          `「${doc.title}」已保存到本机并释放 ${formatFileSize(doc.sizeBytes)} 云端空间。`
+        );
+      } catch (e) {
+        Alert.alert("移出云端失败", e instanceof Error ? e.message : "请稍后重试");
+      } finally {
+        setBusyId(null);
+      }
     },
-    [router, prefs.learningLang]
+    [busyId, loadAll, prefs.learningLang, resolvedUserId]
   );
 
-  return (
-    <>
-      <ScrollView
-        contentContainerStyle={styles.scroll}
-        refreshControl={
-          <RefreshControl
-            colors={[colors.brand500]}
-            onRefresh={() => void load(true, scope)}
-            refreshing={refreshing}
-            tintColor={colors.brand500}
-          />
+  const handleDeleteEntry = useCallback(
+    (entry: UnifiedEntry) => {
+      if (!resolvedUserId || busyId) return;
+      const label = entryTitle(entry);
+      Alert.alert(
+        entry.source === "cloud" ? "删除云端文件" : "删除本机文件",
+        entry.source === "cloud"
+          ? `确定删除云端文件「${label}」吗？删除后将释放云端空间。`
+          : `确定删除本机文件「${label}」吗？`,
+        [
+          { text: "取消", style: "cancel" },
+          {
+            text: "删除",
+            style: "destructive",
+            onPress: () => {
+              setBusyId(entryId(entry));
+              void (async () => {
+                try {
+                  if (entry.source === "local") {
+                    await deleteLocalLibraryItem(resolvedUserId, entry.item.id);
+                  } else {
+                    await apiFetch(`/api/import/${encodeURIComponent(entry.doc.id)}`, {
+                      method: "DELETE"
+                    });
+                  }
+                  await loadAll(true);
+                } catch (e) {
+                  Alert.alert("删除失败", e instanceof Error ? e.message : "请重试");
+                } finally {
+                  setBusyId(null);
+                }
+              })();
+            }
+          }
+        ]
+      );
+    },
+    [busyId, loadAll, resolvedUserId]
+  );
+
+  const handleSyncFolderToCloud = useCallback(
+    async (group: FolderGroup) => {
+      if (!resolvedUserId || busyId) return;
+      const locals = group.items.filter(
+        (e): e is { source: "local"; item: LocalLibraryItem } => e.source === "local"
+      );
+      if (locals.length === 0) return;
+
+      setBusyId(`folder:${group.key}`);
+      let synced = 0;
+      try {
+        for (let i = 0; i < locals.length; i += 1) {
+          const item = locals[i].item;
+          setImportingLabel(`正在加入云端 ${i + 1}/${locals.length} · ${item.title}`);
+          await uploadLocalItemToCloud(item);
+          await deleteLocalLibraryItem(resolvedUserId, item.id);
+          synced += 1;
         }
-        showsVerticalScrollIndicator={false}
-      >
-        <View style={styles.actionHeader}>
-          <View style={styles.actionRow}>
-            <Pressable
-              disabled={uploading}
-              onPress={() => setAlbumModalOpen(true)}
-              style={({ pressed }) => [
-                styles.importBtn,
-                styles.importBtnHalf,
-                uploading && styles.btnDisabled,
-                pressed && styles.cardPressed
-              ]}
-            >
-              {audioUploadingLabel ? (
-                <ActivityIndicator color="#fff" size="small" />
-              ) : (
-                <AppIcon color="#fff" name="headphones" size={15} />
-              )}
-              <Text numberOfLines={1} style={styles.importBtnText}>
-                {audioUploadingLabel || "+ 导入音频精听"}
-              </Text>
-            </Pressable>
+        await loadAll(true);
+        Alert.alert("同步完成", `已将 ${synced} 个文件加入云端。`);
+      } catch (e) {
+        await loadAll(true);
+        Alert.alert(
+          "部分上传中止",
+          `已同步 ${synced} 个文件，后续失败：${e instanceof Error ? e.message : "空间不足或网络错误"}`
+        );
+      } finally {
+        setImportingLabel("");
+        setBusyId(null);
+      }
+    },
+    [busyId, loadAll, resolvedUserId]
+  );
 
-            <Pressable
-              disabled={uploading}
-              onPress={() => void handleImportBook()}
-              style={({ pressed }) => [
-                styles.importBtnSecondary,
-                styles.importBtnHalf,
-                uploading && styles.btnDisabled,
-                pressed && styles.cardPressed
-              ]}
-            >
-              {uploading && !audioUploadingLabel ? (
-                <ActivityIndicator color={colors.brand700} size="small" />
-              ) : (
-                <AppIcon color={colors.brand700} name="shelf" size={15} />
-              )}
-              <Text numberOfLines={1} style={styles.importBtnSecondaryText}>
-                + 导入书籍
-              </Text>
-            </Pressable>
-          </View>
+  const openEntry = useCallback(
+    (entry: UnifiedEntry) => {
+      const kind = entryKind(entry);
+      const id = entry.source === "cloud" ? entry.doc.id : entry.item.id;
+      const title = entryTitle(entry);
+      const lang = entry.source === "cloud" ? (entry.doc.language ?? prefs.learningLang) : entry.item.language;
+      const lastPosition = entry.source === "cloud" ? entry.doc.lastPosition : entry.item.lastPosition;
 
-          <View style={styles.scopeRow}>
-            <Pressable
-              onPress={() => setScope("all")}
-              style={[styles.scopeChip, scope === "all" && styles.scopeChipActive]}
-            >
-              <Text style={[styles.scopeText, scope === "all" && styles.scopeTextActive]}>
-                全部语种
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setScope("current")}
-              style={[styles.scopeChip, scope === "current" && styles.scopeChipActive]}
-            >
-              <Text style={[styles.scopeText, scope === "current" && styles.scopeTextActive]}>
-                仅看{activeLangLabel}
-              </Text>
-            </Pressable>
-          </View>
+      if (kind === "audio") {
+        router.push({
+          pathname: "/import/audio",
+          params: { id, title, language: lang }
+        } as never);
+      } else {
+        router.push({
+          pathname: "/import/[id]",
+          params: { id, title, kind, language: lang, lastPosition }
+        } as never);
+      }
+    },
+    [prefs.learningLang, router]
+  );
+
+  const quotaPct = useMemo(() => {
+    if (!quota || quota.unlimited || !quota.maxBytes || quota.maxBytes <= 0) return 0;
+    return Math.min(100, Math.round((quota.usedBytes / quota.maxBytes) * 100));
+  }, [quota]);
+
+  return (
+    <ScrollView
+      contentContainerStyle={styles.container}
+      refreshControl={
+        <RefreshControl
+          onRefresh={() => void loadAll(true)}
+          refreshing={refreshing}
+          tintColor={colors.brand500}
+        />
+      }
+    >
+      {/* 顶部空间概览卡 + 本地/文件夹导入入口 */}
+      <View style={styles.quotaCard}>
+        <View style={styles.quotaHeader}>
+          <Text style={styles.quotaTitle}>
+            云端同步空间{quota ? `（${quota.tierLabel}）` : ""}
+          </Text>
+          <Text style={styles.quotaValue}>
+            {quota
+              ? `${formatFileSize(quota.usedBytes)} / ${quota.unlimited || quota.maxBytes === null ? "不限" : formatFileSize(quota.maxBytes)}`
+              : "加载中…"}
+          </Text>
         </View>
 
-        {loading ? (
-          <View style={styles.center}>
-            <ActivityIndicator color={colors.brand500} />
-          </View>
-        ) : error ? (
-          <View style={styles.center}>
-            <Text style={styles.errorText}>{error}</Text>
-            <Pressable onPress={() => void load(false, scope)} style={styles.retryBtn}>
-              <Text style={styles.retryText}>重试</Text>
-            </Pressable>
-          </View>
-        ) : docs.length === 0 ? (
-          <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>
-              {scope === "current" ? `暂无${activeLangLabel}导入内容` : "导入库还是空的"}
-            </Text>
-            <Text style={styles.emptyHint}>
-              支持导入本地教材音频（MP3/M4A/WAV，支持多选直传与 AI 双语字幕精听），以及 EPUB/PDF 电子书，Web 与手机端自动同步。
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.sections}>
-            {/* 音频精听（按专辑折叠分组） */}
-            {audioAlbums.length > 0 ? (
-              <View style={styles.sectionBlock}>
-                <Text style={styles.sectionTitle}>音频精听</Text>
-                {audioAlbums.map((album) => {
-                  const expanded = isAlbumExpanded(album.folderName, album.items.length);
-                  const query = (albumQueries[album.folderName] ?? "").trim().toLowerCase();
-                  const visibleCap = albumVisibleCounts[album.folderName] ?? ALBUM_PAGE_SIZE;
-                  const totalSec = album.items.reduce(
-                    (sum, item) => sum + (item.durationSec && item.durationSec > 0 ? item.durationSec : 0),
-                    0
-                  );
-                  const subtitledCount = album.items.filter((item) => item.unitCount > 0).length;
-                  const resumeDoc =
-                    album.items
-                      .filter((item) => /^audio:(\d+)/.test(item.lastPosition || "") && Number(item.lastPosition.slice(6)) > 0)
-                      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))[0] ??
-                    album.items[0];
-                  const hasResume = Boolean(
-                    resumeDoc && /^audio:(\d+)/.test(resumeDoc.lastPosition || "") && Number(resumeDoc.lastPosition.slice(6)) > 0
-                  );
-                  const filtered = query
-                    ? album.items.filter((item) => item.title.toLowerCase().includes(query))
-                    : album.items;
-                  const displayed = query ? filtered : filtered.slice(0, visibleCap);
-                  const remaining = Math.max(0, filtered.length - displayed.length);
-                  const totalMinLabel =
-                    totalSec > 0
-                      ? totalSec >= 3600
-                        ? `约 ${Math.floor(totalSec / 3600)} 小时 ${Math.round((totalSec % 3600) / 60)} 分钟`
-                        : `约 ${Math.max(1, Math.round(totalSec / 60))} 分钟`
-                      : "";
-
-                  return (
-                    <View key={album.folderName} style={styles.albumCard}>
-                      <Pressable
-                        onPress={() => toggleAlbumExpanded(album.folderName, album.items.length)}
-                        style={({ pressed }) => [styles.albumHeaderRow, pressed && styles.cardPressed]}
-                      >
-                        <View style={styles.albumHeaderLeft}>
-                          <View style={styles.albumChevronBox}>
-                            <Text style={styles.albumChevronText}>{expanded ? "▾" : "▸"}</Text>
-                          </View>
-                          <View style={styles.albumHeaderInfo}>
-                            <View style={styles.albumTitleRow}>
-                              <Text numberOfLines={1} style={styles.albumTitle}>
-                                {album.folderName}
-                              </Text>
-                              <View style={styles.albumCountPill}>
-                                <Text style={styles.albumCount}>{album.items.length} 曲</Text>
-                              </View>
-                            </View>
-                            <Text style={styles.albumSubMeta}>
-                              {[
-                                totalMinLabel,
-                                `字幕 ${subtitledCount}/${album.items.length}`,
-                                expanded ? "点此收起" : "点此展开"
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </Text>
-                          </View>
-                        </View>
-                        {resumeDoc ? (
-                          <Pressable
-                            hitSlop={6}
-                            onPress={(e) => {
-                              e.stopPropagation();
-                              handleOpenDoc(resumeDoc);
-                            }}
-                            style={styles.albumQuickPlayBtn}
-                          >
-                            <Text style={styles.albumQuickPlayText}>
-                              {hasResume ? "继续听" : "第 1 曲"}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                      </Pressable>
-
-                      {expanded ? (
-                        <View style={styles.albumBody}>
-                          {album.items.length > ALBUM_COLLAPSE_THRESHOLD ? (
-                            <View style={styles.albumSearchRow}>
-                              <TextInput
-                                autoCapitalize="none"
-                                autoCorrect={false}
-                                onChangeText={(text) =>
-                                  setAlbumQueries((prev) => ({ ...prev, [album.folderName]: text }))
-                                }
-                                placeholder="搜索曲目，如 Unidad 2、Actividad 5…"
-                                placeholderTextColor={colors.textTertiary}
-                                style={styles.albumSearchInput}
-                                value={albumQueries[album.folderName] ?? ""}
-                              />
-                              {query ? (
-                                <Pressable
-                                  onPress={() =>
-                                    setAlbumQueries((prev) => ({ ...prev, [album.folderName]: "" }))
-                                  }
-                                  style={styles.albumSearchClear}
-                                >
-                                  <Text style={styles.albumSearchClearText}>清空</Text>
-                                </Pressable>
-                              ) : null}
-                            </View>
-                          ) : null}
-
-                          {displayed.length === 0 ? (
-                            <Text style={styles.albumEmptyFilter}>没有匹配的曲目</Text>
-                          ) : (
-                            <View style={styles.list}>
-                              {displayed.map((doc) => {
-                                const isDeleting = deletingId === doc.id;
-                                const durLabel = formatClock(doc.durationSec);
-                                const sizeLabel = formatFileSize(doc.sizeBytes);
-                                return (
-                                  <Pressable
-                                    key={doc.id}
-                                    onPress={() => handleOpenDoc(doc)}
-                                    style={({ pressed }) => [styles.trackCard, pressed && styles.cardPressed]}
-                                  >
-                                    <View style={styles.cardHead}>
-                                      <View style={styles.badgesRow}>
-                                        {durLabel ? <Text style={styles.sizeText}>{durLabel}</Text> : null}
-                                        {sizeLabel ? <Text style={styles.sizeText}>{sizeLabel}</Text> : null}
-                                        <View style={styles.langBadge}>
-                                          <Text style={styles.langBadgeText}>{getLangLabel(doc.language)}</Text>
-                                        </View>
-                                      </View>
-                                      <View style={styles.headRight}>
-                                        <Text style={styles.statusText}>精听</Text>
-                                        <Pressable
-                                          disabled={isDeleting}
-                                          hitSlop={10}
-                                          onPress={(e) => {
-                                            e.stopPropagation();
-                                            confirmDelete(doc);
-                                          }}
-                                          style={styles.deleteBtn}
-                                        >
-                                          <Text style={styles.deleteText}>
-                                            {isDeleting ? "删除中…" : "移除"}
-                                          </Text>
-                                        </Pressable>
-                                      </View>
-                                    </View>
-                                    <Text numberOfLines={2} style={styles.trackTitle}>
-                                      {doc.title}
-                                    </Text>
-                                    <View style={styles.cardFoot}>
-                                      <Text style={styles.docMeta}>{formatProgressLabel(doc)}</Text>
-                                      <AppIcon color={colors.textTertiary} name="chevron" size={14} />
-                                    </View>
-                                  </Pressable>
-                                );
-                              })}
-                            </View>
-                          )}
-
-                          {remaining > 0 ? (
-                            <View style={styles.albumMoreRow}>
-                              <Pressable
-                                onPress={() =>
-                                  setAlbumVisibleCounts((prev) => ({
-                                    ...prev,
-                                    [album.folderName]: (prev[album.folderName] ?? ALBUM_PAGE_SIZE) + ALBUM_PAGE_SIZE
-                                  }))
-                                }
-                                style={styles.albumMoreBtn}
-                              >
-                                <Text style={styles.albumMoreText}>
-                                  再显示 {Math.min(ALBUM_PAGE_SIZE, remaining)} 曲（剩 {remaining}）
-                                </Text>
-                              </Pressable>
-                              <Pressable
-                                onPress={() =>
-                                  setAlbumVisibleCounts((prev) => ({
-                                    ...prev,
-                                    [album.folderName]: filtered.length
-                                  }))
-                                }
-                                style={styles.albumMoreAllBtn}
-                              >
-                                <Text style={styles.albumMoreAllText}>展开全部</Text>
-                              </Pressable>
-                            </View>
-                          ) : null}
-                        </View>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </View>
-            ) : null}
-
-            {/* 书籍（EPUB / PDF） */}
-            {bookDocs.length > 0 ? (
-              <View style={styles.sectionBlock}>
-                {audioAlbums.length > 0 ? <Text style={styles.sectionTitle}>电子书与 PDF</Text> : null}
-                <View style={styles.list}>
-                  {bookDocs.map((doc) => {
-                    const isEpub = doc.kind === "epub";
-                    const isDeleting = deletingId === doc.id;
-                    const sizeLabel = formatFileSize(doc.sizeBytes);
-                    const ready = doc.status === "ready";
-                    return (
-                      <Pressable
-                        key={doc.id}
-                        onPress={() => handleOpenDoc(doc)}
-                        style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}
-                      >
-                        <View style={styles.cardHead}>
-                          <View style={styles.badgesRow}>
-                            <View style={[styles.kindBadge, !isEpub && styles.kindBadgePdf]}>
-                              <Text style={[styles.kindText, !isEpub && styles.kindTextPdf]}>
-                                {doc.kind.toUpperCase()}
-                              </Text>
-                            </View>
-                            <View style={styles.langBadge}>
-                              <Text style={styles.langBadgeText}>{getLangLabel(doc.language)}</Text>
-                            </View>
-                            {sizeLabel ? <Text style={styles.sizeText}>{sizeLabel}</Text> : null}
-                          </View>
-
-                          <View style={styles.headRight}>
-                            <Text style={[styles.statusText, !ready && styles.statusFail]}>
-                              {ready ? "精读" : doc.status === "uploading" ? "未传完" : "失败"}
-                            </Text>
-                            <Pressable
-                              disabled={isDeleting}
-                              hitSlop={10}
-                              onPress={(e) => {
-                                e.stopPropagation();
-                                confirmDelete(doc);
-                              }}
-                              style={styles.deleteBtn}
-                            >
-                              <Text style={styles.deleteText}>{isDeleting ? "删除中…" : "移除"}</Text>
-                            </Pressable>
-                          </View>
-                        </View>
-
-                        <Text numberOfLines={2} style={styles.docTitle}>
-                          {doc.title}
-                        </Text>
-
-                        <View style={styles.cardFoot}>
-                          <Text style={styles.docMeta}>{formatProgressLabel(doc)}</Text>
-                          <AppIcon color={colors.textTertiary} name="chevron" size={14} />
-                        </View>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-            ) : null}
-          </View>
-        )}
-      </ScrollView>
-
-      {/* Album Name Prompt before picking audio files */}
-      <Modal
-        animationType="fade"
-        onRequestClose={() => setAlbumModalOpen(false)}
-        transparent
-        visible={albumModalOpen}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>导入音频精听</Text>
-            <Text style={styles.modalHint}>
-              可填写教材 / 专辑名称进行分组（支持一次多选多个 MP3/M4A/WAV 文件直传）。
-            </Text>
-            <TextInput
-              maxLength={80}
-              onChangeText={setAlbumDraft}
-              placeholder="专辑 / 教材名（选填，如 Aula Internacional 1）"
-              placeholderTextColor={colors.textTertiary}
-              style={styles.modalInput}
-              value={albumDraft}
+        {quota && !quota.unlimited && quota.maxBytes !== null ? (
+          <View style={styles.progressTrack}>
+            <View
+              style={[
+                styles.progressFill,
+                {
+                  width: `${Math.max(quota.usedBytes > 0 ? 3 : 0, quotaPct)}%`,
+                  backgroundColor: quotaPct >= 90 ? colors.danger : colors.brand500
+                }
+              ]}
             />
-            <View style={styles.modalBtns}>
-              <Pressable onPress={() => setAlbumModalOpen(false)} style={styles.modalCancel}>
-                <Text style={styles.modalCancelText}>取消</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => void handlePickAndUploadAudio(albumDraft)}
-                style={styles.modalConfirm}
-              >
-                <Text style={styles.modalConfirmText}>选择音频文件</Text>
-              </Pressable>
-            </View>
           </View>
+        ) : null}
+
+        <Text style={styles.quotaSub}>
+          {quota
+            ? `云端文件 ${quota.usedFiles}${quota.maxFiles ? `/${quota.maxFiles}` : ""} · `
+            : ""}
+          本机存储 {formatFileSize(localTotalBytes)}（{localItems.length} 个文件，不占云端空间）
+        </Text>
+
+        <View style={styles.importRow}>
+          <Pressable
+            disabled={Boolean(importingLabel || busyId)}
+            onPress={() => void handleImportLocalFiles()}
+            style={({ pressed }) => [
+              styles.importBtnSecondary,
+              pressed && styles.pressed,
+              Boolean(importingLabel || busyId) && styles.disabled
+            ]}
+          >
+            <AppIcon color={colors.brand700} name="book" size={16} />
+            <Text style={styles.importBtnSecondaryText}>导入本地文件</Text>
+          </Pressable>
+
+          <Pressable
+            disabled={Boolean(importingLabel || busyId)}
+            onPress={() => void handleImportSingleLevelFolder()}
+            style={({ pressed }) => [
+              styles.importBtnPrimary,
+              pressed && styles.pressed,
+              Boolean(importingLabel || busyId) && styles.disabled
+            ]}
+          >
+            <AppIcon color="#FFFFFF" name="shelf" size={16} />
+            <Text style={styles.importBtnPrimaryText}>导入文件夹（单级）</Text>
+          </Pressable>
         </View>
-      </Modal>
-    </>
+
+        {importingLabel ? (
+          <View style={styles.progressRow}>
+            <ActivityIndicator color={colors.brand600} size="small" />
+            <Text numberOfLines={1} style={styles.progressLabel}>
+              {importingLabel}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+
+      {error ? <Text style={styles.errorText}>{error}</Text> : null}
+
+      {loading ? (
+        <View style={styles.centerBox}>
+          <ActivityIndicator color={colors.brand500} />
+          <Text style={styles.hintText}>正在加载书架…</Text>
+        </View>
+      ) : activeGroup ? (
+        /* 文件夹内部视图（混合展示文档 + 音频） */
+        <View style={styles.folderDetailWrap}>
+          <View style={styles.folderBar}>
+            <Pressable
+              onPress={() => {
+                setActiveFolderKey(null);
+                setSearchQuery("");
+                setVisibleCount(FOLDER_PAGE_SIZE);
+              }}
+              style={styles.backFolderBtn}
+            >
+              <Text style={styles.backFolderText}>‹ 全部文件夹</Text>
+            </Pressable>
+
+            {activeGroup.localCount > 0 ? (
+              <Pressable
+                disabled={Boolean(busyId || importingLabel)}
+                onPress={() => void handleSyncFolderToCloud(activeGroup)}
+                style={[styles.syncAllBtn, Boolean(busyId || importingLabel) && styles.disabled]}
+              >
+                <Text style={styles.syncAllBtnText}>
+                  本机 {activeGroup.localCount} 项加入云端
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          <View style={styles.folderHeading}>
+            <Text style={styles.folderTitle}>{activeGroup.displayName}</Text>
+            <Text style={styles.folderSub}>
+              {[
+                activeGroup.docCount > 0 ? `${activeGroup.docCount} 本文档` : "",
+                activeGroup.audioCount > 0 ? `${activeGroup.audioCount} 条音频` : "",
+                formatFileSize(activeGroup.totalBytes)
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </Text>
+          </View>
+
+          {activeGroup.items.length > 6 ? (
+            <View style={styles.searchBox}>
+              <AppIcon color={colors.textTertiary} name="search" size={15} />
+              <TextInput
+                onChangeText={setSearchQuery}
+                placeholder="搜索文件夹内音频或文档…"
+                placeholderTextColor={colors.textTertiary}
+                style={styles.searchInput}
+                value={searchQuery}
+              />
+            </View>
+          ) : null}
+
+          {activeDocs.length > 0 ? (
+            <View style={styles.sectionBlock}>
+              <Text style={styles.sectionHeading}>可阅览文档（{activeDocs.length}）</Text>
+              {activeDocs.map((entry) => {
+                const id = entryId(entry);
+                const isBusy = busyId === id;
+                return (
+                  <View key={id} style={styles.itemCard}>
+                    <Pressable onPress={() => openEntry(entry)} style={styles.itemMain}>
+                      <View style={styles.badgeRow}>
+                        <Text style={styles.kindTag}>{entryKind(entry).toUpperCase()}</Text>
+                        <Text
+                          style={[
+                            styles.storageTag,
+                            entry.source === "cloud" ? styles.storageTagCloud : styles.storageTagLocal
+                          ]}
+                        >
+                          {entry.source === "cloud" ? "云端" : "本机"}
+                        </Text>
+                      </View>
+                      <Text numberOfLines={2} style={styles.itemTitle}>
+                        {entryTitle(entry)}
+                      </Text>
+                      <Text style={styles.itemMeta}>{formatEntryMeta(entry)}</Text>
+                    </Pressable>
+
+                    <View style={styles.itemActions}>
+                      {entry.source === "local" ? (
+                        <Pressable
+                          disabled={Boolean(busyId)}
+                          onPress={() => void handleSyncLocalToCloud(entry.item)}
+                          style={styles.actionCloudBtn}
+                        >
+                          {isBusy ? (
+                            <ActivityIndicator color={colors.brand700} size="small" />
+                          ) : (
+                            <Text style={styles.actionCloudText}>加入云端</Text>
+                          )}
+                        </Pressable>
+                      ) : (
+                        <Pressable
+                          disabled={Boolean(busyId)}
+                          onPress={() => void handleMoveCloudToLocal(entry.doc)}
+                          style={styles.actionLocalBtn}
+                        >
+                          {isBusy ? (
+                            <ActivityIndicator color={colors.text} size="small" />
+                          ) : (
+                            <Text style={styles.actionLocalText}>移出云端</Text>
+                          )}
+                        </Pressable>
+                      )}
+                      <Pressable
+                        disabled={Boolean(busyId)}
+                        onPress={() => handleDeleteEntry(entry)}
+                        style={styles.actionDeleteBtn}
+                      >
+                        <Text style={styles.actionDeleteText}>删除</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {activeAudios.length > 0 ? (
+            <View style={styles.sectionBlock}>
+              <Text style={styles.sectionHeading}>可精听音频（{activeAudios.length}）</Text>
+              {activeAudios.slice(0, visibleCount).map((entry, idx) => {
+                const id = entryId(entry);
+                const isBusy = busyId === id;
+                return (
+                  <View key={id} style={styles.itemCard}>
+                    <Pressable onPress={() => openEntry(entry)} style={styles.itemMain}>
+                      <View style={styles.badgeRow}>
+                        <Text style={styles.indexTag}>#{idx + 1}</Text>
+                        <Text
+                          style={[
+                            styles.storageTag,
+                            entry.source === "cloud" ? styles.storageTagCloud : styles.storageTagLocal
+                          ]}
+                        >
+                          {entry.source === "cloud" ? "云端" : "本机"}
+                        </Text>
+                      </View>
+                      <Text numberOfLines={2} style={styles.itemTitle}>
+                        {entryTitle(entry)}
+                      </Text>
+                      <Text style={styles.itemMeta}>{formatEntryMeta(entry)}</Text>
+                    </Pressable>
+
+                    <View style={styles.itemActions}>
+                      {entry.source === "local" ? (
+                        <Pressable
+                          disabled={Boolean(busyId)}
+                          onPress={() => void handleSyncLocalToCloud(entry.item)}
+                          style={styles.actionCloudBtn}
+                        >
+                          {isBusy ? (
+                            <ActivityIndicator color={colors.brand700} size="small" />
+                          ) : (
+                            <Text style={styles.actionCloudText}>加入云端</Text>
+                          )}
+                        </Pressable>
+                      ) : (
+                        <Pressable
+                          disabled={Boolean(busyId)}
+                          onPress={() => void handleMoveCloudToLocal(entry.doc)}
+                          style={styles.actionLocalBtn}
+                        >
+                          {isBusy ? (
+                            <ActivityIndicator color={colors.text} size="small" />
+                          ) : (
+                            <Text style={styles.actionLocalText}>移出云端</Text>
+                          )}
+                        </Pressable>
+                      )}
+                      <Pressable
+                        disabled={Boolean(busyId)}
+                        onPress={() => handleDeleteEntry(entry)}
+                        style={styles.actionDeleteBtn}
+                      >
+                        <Text style={styles.actionDeleteText}>删除</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                );
+              })}
+
+              {activeAudios.length > visibleCount ? (
+                <Pressable
+                  onPress={() => setVisibleCount((c) => c + FOLDER_PAGE_SIZE)}
+                  style={styles.loadMoreBtn}
+                >
+                  <Text style={styles.loadMoreText}>
+                    展开更多音频（还有 {activeAudios.length - visibleCount} 条）
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : folderGroups.length === 0 ? (
+        <View style={styles.emptyCard}>
+          <AppIcon color={colors.brand500} name="shelf" size={28} />
+          <Text style={styles.emptyTitle}>书架还是空的</Text>
+          <Text style={styles.emptySub}>
+            导入 PDF、EPUB 或音频文件夹，默认保存在手机本机（不占云端免费空间），需要跨设备同步时可一键加入云端。
+          </Text>
+        </View>
+      ) : (
+        /* 文件夹卡片总览 */
+        <View style={styles.folderGrid}>
+          {folderGroups.map((group) => {
+            const storageBadge =
+              group.cloudCount > 0 && group.localCount > 0
+                ? "本机+云端"
+                : group.cloudCount > 0
+                  ? "云端同步"
+                  : "仅本机";
+            return (
+              <Pressable
+                key={group.key}
+                onPress={() => {
+                  setActiveFolderKey(group.key);
+                  setSearchQuery("");
+                  setVisibleCount(FOLDER_PAGE_SIZE);
+                }}
+                style={({ pressed }) => [styles.folderCard, pressed && styles.pressed]}
+              >
+                <View style={styles.folderCardTop}>
+                  <View style={styles.folderIconBox}>
+                    <AppIcon color={colors.brand600} name="shelf" size={20} />
+                  </View>
+                  <Text
+                    style={[
+                      styles.storageTag,
+                      group.cloudCount > 0 ? styles.storageTagCloud : styles.storageTagLocal
+                    ]}
+                  >
+                    {storageBadge}
+                  </Text>
+                </View>
+
+                <Text numberOfLines={2} style={styles.folderCardTitle}>
+                  {group.displayName}
+                </Text>
+                <Text style={styles.folderCardMeta}>
+                  {[
+                    group.docCount > 0 ? `${group.docCount} 文档` : "",
+                    group.audioCount > 0 ? `${group.audioCount} 音频` : "",
+                    formatFileSize(group.totalBytes)
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </Text>
+
+                <View style={styles.folderCardFooter}>
+                  <Text style={styles.folderOpenLink}>点开文件夹阅览</Text>
+                  <Text style={styles.folderCountText}>共 {group.items.length} 项 ›</Text>
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  scroll: {
-    paddingHorizontal: spacing.xl,
-    paddingTop: spacing.md,
-    paddingBottom: spacing.xxl,
+  container: {
+    padding: spacing.md,
+    paddingBottom: 96,
     gap: spacing.md
   },
-  actionHeader: { gap: spacing.sm },
-  actionRow: { flexDirection: "row", gap: 10 },
-  importBtnHalf: { flex: 1 },
-  importBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    height: 44,
-    paddingHorizontal: 10,
-    borderRadius: radius.md,
-    backgroundColor: colors.brand600
-  },
-  importBtnText: { fontSize: 13, fontWeight: "700", color: "#fff" },
-  importBtnSecondary: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    height: 44,
-    paddingHorizontal: 10,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.brand500,
-    backgroundColor: colors.brand50
-  },
-  importBtnSecondaryText: { fontSize: 13, fontWeight: "700", color: colors.brand700 },
-  scopeRow: { flexDirection: "row", gap: 8 },
-  scopeChip: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.bg
-  },
-  scopeChipActive: {
-    borderColor: colors.brand500,
-    backgroundColor: colors.brand50
-  },
-  scopeText: { fontSize: 12, fontWeight: "600", color: colors.textSecondary },
-  scopeTextActive: { color: colors.brand700 },
-  btnDisabled: { opacity: 0.6 },
-  center: { paddingVertical: 60, alignItems: "center", gap: spacing.md },
-  errorText: { fontSize: 13, color: colors.danger, textAlign: "center" },
-  retryBtn: {
-    paddingHorizontal: spacing.xl,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.pill,
-    backgroundColor: colors.brand500
-  },
-  retryText: { fontSize: 13, fontWeight: "700", color: "#fff" },
-  emptyCard: {
+  quotaCard: {
+    backgroundColor: colors.surface,
     borderRadius: radius.lg,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.bg,
-    padding: spacing.xl,
-    gap: 6
+    padding: spacing.md,
+    gap: 10
   },
-  emptyTitle: { fontSize: 15, fontWeight: "700", color: colors.text },
-  emptyHint: { fontSize: 13, lineHeight: 20, color: colors.textSecondary },
-  sections: { gap: spacing.lg },
-  sectionBlock: { gap: spacing.sm },
-  sectionTitle: { fontSize: 14, fontWeight: "700", color: colors.textSecondary, paddingLeft: 2 },
-  albumCard: {
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.bg,
-    overflow: "hidden"
-  },
-  albumHeaderRow: {
+  quotaHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: spacing.md,
-    paddingVertical: 12,
-    gap: 10
+    gap: 8
   },
-  albumHeaderLeft: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10
-  },
-  albumChevronBox: {
-    width: 28,
-    height: 28,
-    borderRadius: 10,
-    backgroundColor: colors.brand50,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  albumChevronText: { fontSize: 13, fontWeight: "700", color: colors.brand700 },
-  albumHeaderInfo: { flex: 1, gap: 2 },
-  albumTitleRow: { flexDirection: "row", alignItems: "center", gap: 6 },
-  albumTitle: { fontSize: 14.5, fontWeight: "700", color: colors.text, flexShrink: 1 },
-  albumCountPill: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceMuted
-  },
-  albumCount: { fontSize: 11, fontWeight: "600", color: colors.textSecondary },
-  albumSubMeta: { fontSize: 11.5, color: colors.textTertiary },
-  albumQuickPlayBtn: {
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: radius.pill,
-    backgroundColor: colors.brand600
-  },
-  albumQuickPlayText: { fontSize: 11.5, fontWeight: "700", color: "#fff" },
-  albumBody: {
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    backgroundColor: colors.bgSubtle,
-    padding: spacing.sm,
-    gap: spacing.sm
-  },
-  albumSearchRow: { flexDirection: "row", alignItems: "center", gap: 8 },
-  albumSearchInput: {
-    flex: 1,
-    height: 36,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.bg,
-    paddingHorizontal: 12,
-    fontSize: 12.5,
+  quotaTitle: {
+    fontSize: 13,
+    fontWeight: "700",
     color: colors.text
   },
-  albumSearchClear: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceMuted
+  quotaValue: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.brand700
   },
-  albumSearchClearText: { fontSize: 11.5, fontWeight: "600", color: colors.textSecondary },
-  albumEmptyFilter: {
-    textAlign: "center",
-    paddingVertical: 14,
-    fontSize: 12.5,
-    color: colors.textTertiary
+  progressTrack: {
+    height: 7,
+    borderRadius: 999,
+    backgroundColor: colors.surfaceMuted,
+    overflow: "hidden"
   },
-  trackCard: {
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.bg,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 11,
-    gap: 6
+  progressFill: {
+    height: "100%",
+    borderRadius: 999
   },
-  trackTitle: { fontSize: 14, fontWeight: "700", color: colors.text, lineHeight: 20 },
-  albumMoreRow: {
+  quotaSub: {
+    fontSize: 11,
+    color: colors.textSecondary,
+    lineHeight: 16
+  },
+  importRow: {
     flexDirection: "row",
+    gap: 10,
+    marginTop: 4
+  },
+  importBtnPrimary: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
     justifyContent: "center",
+    gap: 6,
+    height: 40,
+    borderRadius: radius.md,
+    backgroundColor: colors.brand600
+  },
+  importBtnPrimaryText: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700"
+  },
+  importBtnSecondary: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 40,
+    borderRadius: radius.md,
+    backgroundColor: colors.brand50,
+    borderWidth: 1,
+    borderColor: colors.brand100
+  },
+  importBtnSecondaryText: {
+    color: colors.brand700,
+    fontSize: 13,
+    fontWeight: "700"
+  },
+  progressRow: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 8,
     paddingTop: 4
   },
-  albumMoreBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: radius.pill,
+  progressLabel: {
+    flex: 1,
+    fontSize: 12,
+    color: colors.brand700,
+    fontWeight: "600"
+  },
+  errorText: {
+    fontSize: 12,
+    color: colors.danger,
+    backgroundColor: "#FEF2F2",
+    padding: 10,
+    borderRadius: radius.md
+  },
+  centerBox: {
+    paddingVertical: 48,
+    alignItems: "center",
+    gap: 10
+  },
+  hintText: {
+    fontSize: 13,
+    color: colors.textSecondary
+  },
+  emptyCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
     borderWidth: 1,
+    borderStyle: "dashed",
     borderColor: colors.border,
-    backgroundColor: colors.bg
+    padding: 28,
+    alignItems: "center",
+    gap: 10
   },
-  albumMoreText: { fontSize: 12, fontWeight: "600", color: colors.text },
-  albumMoreAllBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceMuted
+  emptyTitle: {
+    fontSize: 16,
+    fontWeight: "700",
+    color: colors.text
   },
-  albumMoreAllText: { fontSize: 12, fontWeight: "600", color: colors.textSecondary },
-  list: { gap: spacing.sm },
-  card: {
+  emptySub: {
+    fontSize: 13,
+    lineHeight: 20,
+    textAlign: "center",
+    color: colors.textSecondary
+  },
+  folderGrid: {
+    gap: 12
+  },
+  folderCard: {
+    backgroundColor: colors.surface,
     borderRadius: radius.lg,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.bg,
-    padding: spacing.lg,
+    padding: spacing.md,
     gap: 8
   },
-  cardPressed: { opacity: 0.78 },
-  cardHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  badgesRow: { flexDirection: "row", alignItems: "center", gap: 6 },
-  headRight: { flexDirection: "row", alignItems: "center", gap: 10 },
-  kindBadge: {
-    backgroundColor: colors.brand50,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radius.pill
-  },
-  kindBadgePdf: { backgroundColor: colors.amber50 },
-  kindText: { fontSize: 10.5, fontWeight: "700", color: colors.brand700 },
-  kindTextPdf: { color: colors.amber700 },
-  langBadge: {
-    backgroundColor: colors.surfaceMuted,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radius.pill
-  },
-  langBadgeText: { fontSize: 10.5, fontWeight: "600", color: colors.textSecondary },
-  sizeText: { fontSize: 11, color: colors.textTertiary },
-  statusText: { fontSize: 12, fontWeight: "600", color: colors.brand600 },
-  statusFail: { color: colors.danger },
-  deleteBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    backgroundColor: colors.dangerBg
-  },
-  deleteText: { fontSize: 11, fontWeight: "600", color: colors.danger },
-  docTitle: { fontSize: 15.5, fontWeight: "700", color: colors.text, lineHeight: 22 },
-  cardFoot: {
+  folderCardTop: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between"
   },
-  docMeta: { fontSize: 12, color: colors.textSecondary },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.45)",
-    justifyContent: "center",
-    paddingHorizontal: spacing.xl
+  folderIconBox: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    backgroundColor: colors.brand50,
+    alignItems: "center",
+    justifyContent: "center"
   },
-  modalCard: {
-    borderRadius: radius.lg,
-    backgroundColor: colors.bg,
-    padding: spacing.xl,
+  folderCardTitle: {
+    fontSize: 16,
+    fontWeight: "700",
+    color: colors.text
+  },
+  folderCardMeta: {
+    fontSize: 12,
+    color: colors.textSecondary
+  },
+  folderCardFooter: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    borderTopWidth: 1,
+    borderTopColor: colors.surfaceMuted,
+    paddingTop: 10,
+    marginTop: 2
+  },
+  folderOpenLink: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.brand600
+  },
+  folderCountText: {
+    fontSize: 12,
+    color: colors.textTertiary
+  },
+  folderDetailWrap: {
     gap: 12
   },
-  modalTitle: { fontSize: 16, fontWeight: "700", color: colors.text },
-  modalHint: { fontSize: 12.5, lineHeight: 19, color: colors.textSecondary },
-  modalInput: {
-    height: 44,
+  folderBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8
+  },
+  backFolderBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border
+  },
+  backFolderText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: colors.text
+  },
+  syncAllBtn: {
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: radius.sm,
+    backgroundColor: colors.brand600
+  },
+  syncAllBtnText: {
+    color: "#FFFFFF",
+    fontSize: 12,
+    fontWeight: "700"
+  },
+  folderHeading: {
+    gap: 2
+  },
+  folderTitle: {
+    fontSize: 18,
+    fontWeight: "800",
+    color: colors.text
+  },
+  folderSub: {
+    fontSize: 12,
+    color: colors.textSecondary
+  },
+  searchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: colors.surface,
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.border,
     paddingHorizontal: 12,
-    fontSize: 14,
-    color: colors.text,
-    backgroundColor: colors.bgSubtle
+    height: 40
   },
-  modalBtns: { flexDirection: "row", justifyContent: "flex-end", gap: 10, marginTop: 4 },
-  modalCancel: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: radius.pill,
+  searchInput: {
+    flex: 1,
+    fontSize: 13,
+    color: colors.text
+  },
+  sectionBlock: {
+    gap: 8
+  },
+  sectionHeading: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: colors.text,
+    marginTop: 4
+  },
+  itemCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: 12,
+    gap: 10
+  },
+  itemMain: {
+    gap: 4
+  },
+  badgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6
+  },
+  kindTag: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: colors.text,
+    backgroundColor: colors.surfaceMuted,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999
+  },
+  indexTag: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: colors.brand700,
+    backgroundColor: colors.brand50,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999
+  },
+  storageTag: {
+    fontSize: 10,
+    fontWeight: "700",
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    overflow: "hidden"
+  },
+  storageTagCloud: {
+    color: colors.brand700,
+    backgroundColor: colors.brand50
+  },
+  storageTagLocal: {
+    color: colors.textSecondary,
     backgroundColor: colors.surfaceMuted
   },
-  modalCancelText: { fontSize: 13, fontWeight: "600", color: colors.textSecondary },
-  modalConfirm: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: radius.pill,
-    backgroundColor: colors.brand600
+  itemTitle: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: colors.text
   },
-  modalConfirmText: { fontSize: 13, fontWeight: "700", color: "#fff" }
+  itemMeta: {
+    fontSize: 11,
+    color: colors.textSecondary
+  },
+  itemActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: colors.surfaceMuted,
+    paddingTop: 8
+  },
+  actionCloudBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: radius.sm,
+    backgroundColor: colors.brand50
+  },
+  actionCloudText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: colors.brand700
+  },
+  actionLocalBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceMuted
+  },
+  actionLocalText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: colors.text
+  },
+  actionDeleteBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: radius.sm
+  },
+  actionDeleteText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.danger
+  },
+  loadMoreBtn: {
+    paddingVertical: 12,
+    borderRadius: radius.md,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: "center"
+  },
+  loadMoreText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.brand600
+  },
+  pressed: {
+    opacity: 0.85
+  },
+  disabled: {
+    opacity: 0.5
+  }
 });

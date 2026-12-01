@@ -1,7 +1,18 @@
-// Timestamp: 2026-12-01 16:08
+// Timestamp: 2026-12-02 04:50
 import { Directory, File, Paths } from "expo-file-system";
 import { API_BASE, ApiError, apiFetch, tokenStore } from "@/api/client";
+import type { LocalLibraryItem } from "@/lib/localLibrary";
 import type { LearningLanguage } from "@/lib/preferences";
+
+export type StorageQuotaSummary = {
+  tier: "admin" | "ultra" | "premium" | "free";
+  tierLabel: string;
+  unlimited: boolean;
+  maxBytes: number | null;
+  maxFiles: number | null;
+  usedBytes: number;
+  usedFiles: number;
+};
 
 export type AudioCue = {
   start: number;
@@ -299,3 +310,329 @@ export async function putAudioSubtitles(
     body: JSON.stringify(payload)
   });
 }
+
+/**
+ * 将任意本机文件（PDF / EPUB / 音频）上传到云端（阿里云 OSS），并同步本机进度与字幕。
+ */
+export async function uploadLocalItemToCloud(item: LocalLibraryItem): Promise<ImportedAudioDoc> {
+  const fileObj = new File(item.localUri);
+  const sizeBytes =
+    typeof fileObj.size === "number" && fileObj.size > 0 ? fileObj.size : item.sizeBytes;
+  if (sizeBytes <= 0) {
+    throw new Error("本机原文件缺失，无法上传云端");
+  }
+
+  const tryProxyFallback = async () => {
+    const form = new FormData();
+    form.append("file", {
+      uri: item.localUri,
+      name: item.filename,
+      type: item.mimeType
+    } as unknown as Blob);
+    form.append("title", item.title);
+    form.append("language", item.language);
+    if (item.folder) form.append("folder", item.folder);
+    if (item.durationSec) form.append("durationSec", String(item.durationSec));
+    const fallback = await apiFetch<{ document: ImportedAudioDoc }>("/api/import/upload", {
+      method: "POST",
+      body: form
+    });
+    return fallback.document;
+  };
+
+  let presign: { uploadUrl: string; ossKey: string; contentType: string };
+  try {
+    presign = await apiFetch<{
+      uploadUrl: string;
+      ossKey: string;
+      contentType: string;
+    }>("/api/import/presign", {
+      method: "POST",
+      body: JSON.stringify({
+        filename: item.filename,
+        kind: item.kind,
+        sizeBytes,
+        contentType: item.mimeType
+      })
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+      throw err;
+    }
+    if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+      return tryProxyFallback();
+    }
+    throw err;
+  }
+
+  let putOk = false;
+  let putStatus = 0;
+  try {
+    const localBlob = await (await fetch(item.localUri)).blob();
+    const putRes = await fetch(presign.uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Type": presign.contentType || item.mimeType
+      },
+      body: localBlob
+    });
+    putOk = putRes.ok;
+    putStatus = putRes.status;
+  } catch {
+    putOk = false;
+    putStatus = 0;
+  }
+
+  if (!putOk) {
+    if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+      return tryProxyFallback();
+    }
+    throw new Error(`上传云端失败 (${putStatus || "network"})`);
+  }
+
+  const created = await apiFetch<{ document: ImportedAudioDoc }>("/api/import/document", {
+    method: "POST",
+    body: JSON.stringify({
+      title: item.title,
+      kind: item.kind,
+      ossKey: presign.ossKey,
+      sizeBytes,
+      unitCount: item.unitCount,
+      folder: item.folder ?? undefined,
+      mimeType: presign.contentType || item.mimeType,
+      durationSec: item.durationSec ?? undefined,
+      language: item.language,
+      ...(item.lastPosition ? { lastPosition: item.lastPosition } : {}),
+      ...(Array.isArray(item.transcript) && item.transcript.length > 0
+        ? { transcript: item.transcript }
+        : {})
+    })
+  });
+
+  return created.document;
+}
+
+/**
+ * 为纯本地音频生成高精度 AI 双语字幕（走临时 tmp-asr/ OSS 通道，识别完成立即清理，不占云端空间）。
+ */
+export async function generateLocalAudioSubtitles(
+  item: LocalLibraryItem,
+  durationSec?: number
+): Promise<{ cues: AudioCue[]; durationSec?: number; chargedCredits?: number }> {
+  const fileObj = new File(item.localUri);
+  const sizeBytes =
+    typeof fileObj.size === "number" && fileObj.size > 0 ? fileObj.size : item.sizeBytes;
+
+  // Step 1: Try temporary OSS presign -> direct PUT -> DashScope full-track ASR
+  try {
+    const presign = await apiFetch<{
+      uploadUrl: string;
+      tmpOssKey: string;
+      contentType: string;
+    }>("/api/import/local-subtitles", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "presign",
+        filename: item.filename,
+        mimeType: item.mimeType,
+        sizeBytes
+      })
+    });
+
+    const localBlob = await (await fetch(item.localUri)).blob();
+    const putRes = await fetch(presign.uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": presign.contentType || item.mimeType },
+      body: localBlob
+    });
+
+    if (putRes.ok) {
+      return await apiFetch<{ cues: AudioCue[]; durationSec?: number; chargedCredits?: number }>(
+        "/api/import/local-subtitles",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            action: "transcribe",
+            tmpOssKey: presign.tmpOssKey,
+            language: item.language,
+            durationSec: durationSec || item.durationSec || undefined
+          })
+        }
+      );
+    }
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 401 || err.status === 402 || err.status === 429 || err.status === 503)) {
+      throw err;
+    }
+    // Fall through to FormData fallback if <= 4MB
+  }
+
+  if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+    const form = new FormData();
+    form.append("file", {
+      uri: item.localUri,
+      name: item.filename,
+      type: item.mimeType
+    } as unknown as Blob);
+    form.append("language", item.language);
+    if (durationSec || item.durationSec) {
+      form.append("durationSec", String(durationSec || item.durationSec));
+    }
+    return await apiFetch<{ cues: AudioCue[]; durationSec?: number; chargedCredits?: number }>(
+      "/api/import/local-subtitles",
+      {
+        method: "POST",
+        body: form
+      }
+    );
+  }
+
+  throw new Error("临时上传音频失败，请检查网络连接后重试");
+}
+
+/**
+ * 为纯本地 PDF / EPUB 提供一次性无状态文本解析（不入库、不占云端额度）。
+ */
+export async function parseLocalDocumentViaServer<T>(item: LocalLibraryItem): Promise<T> {
+  const fileObj = new File(item.localUri);
+  const sizeBytes =
+    typeof fileObj.size === "number" && fileObj.size > 0 ? fileObj.size : item.sizeBytes;
+
+  if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+    const form = new FormData();
+    form.append("file", {
+      uri: item.localUri,
+      name: item.filename,
+      type: item.mimeType
+    } as unknown as Blob);
+    form.append("kind", item.kind);
+    return await apiFetch<T>("/api/import/parse-local", {
+      method: "POST",
+      body: form
+    });
+  }
+
+  const presign = await apiFetch<{
+    uploadUrl: string;
+    tmpOssKey: string;
+    contentType: string;
+  }>("/api/import/parse-local", {
+    method: "POST",
+    body: JSON.stringify({
+      action: "presign",
+      kind: item.kind,
+      sizeBytes
+    })
+  });
+
+  const localBlob = await (await fetch(item.localUri)).blob();
+  const putRes = await fetch(presign.uploadUrl, {
+    method: "PUT",
+    headers: { "Content-Type": presign.contentType || item.mimeType },
+    body: localBlob
+  });
+  if (!putRes.ok) {
+    throw new Error(`解析临时上传失败 (${putRes.status})`);
+  }
+
+  return await apiFetch<T>("/api/import/parse-local", {
+    method: "POST",
+    body: JSON.stringify({
+      action: "parse",
+      kind: item.kind,
+      tmpOssKey: presign.tmpOssKey
+    })
+  });
+}
+
+/**
+ * 从云端下载原文件到临时路径，供「移出云端（保留本机）」使用。
+ */
+export async function downloadCloudFileToTemp(
+  id: string,
+  kind: "pdf" | "epub" | "audio",
+  mimeType?: string | null
+): Promise<string> {
+  const token = await tokenStore.getAccess();
+  const dir = new Directory(Paths.cache, "cloud-move");
+  if (!dir.exists) dir.create({ intermediates: true });
+  const ext = kind === "pdf" ? ".pdf" : kind === "epub" ? ".epub" : extForAudioMime(mimeType);
+  const target = new File(dir, `${id.replace(/[^a-zA-Z0-9_-]/g, "")}_${Date.now()}${ext}`);
+  const downloaded = await File.downloadFileAsync(
+    `${API_BASE}/api/import/${encodeURIComponent(id)}/file`,
+    target,
+    token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+  );
+  if (!downloaded.exists) {
+    throw new Error("下载云端原件失败");
+  }
+  return downloaded.uri;
+}
+
+/** 轻量纯前端字幕文本解析（支持 SRT / VTT / LRC / 纯文本），用于纯本地音频离线导入字幕 */
+export function parseRawSubtitleTextLocal(rawText: string, durationSec?: number): AudioCue[] {
+  const text = (rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!text) return [];
+
+  // SRT / VTT
+  const blocks = text.replace(/^WEBVTT[^\n]*\n+/i, "").split(/\n{2,}/);
+  const timedCues: AudioCue[] = [];
+  const timeRe = /(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})/;
+
+  for (const block of blocks) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    const tsIdx = lines.findIndex((l) => timeRe.test(l));
+    if (tsIdx >= 0) {
+      const m = timeRe.exec(lines[tsIdx]);
+      if (!m) continue;
+      const start =
+        (Number(m[1] || 0) * 3600) +
+        Number(m[2]) * 60 +
+        Number(m[3]) +
+        Number(m[4].padEnd(3, "0")) / 1000;
+      const end =
+        (Number(m[5] || 0) * 3600) +
+        Number(m[6]) * 60 +
+        Number(m[7]) +
+        Number(m[8].padEnd(3, "0")) / 1000;
+      const body = lines.slice(tsIdx + 1).join(" ").replace(/<[^>]+>/g, "").trim();
+      if (body) {
+        timedCues.push({ start, dur: Math.max(0.5, end - start), text: body });
+      }
+    }
+  }
+  if (timedCues.length > 0) return timedCues.sort((a, b) => a.start - b.start);
+
+  // LRC
+  const lrcLines: Array<{ start: number; text: string }> = [];
+  for (const line of text.split("\n")) {
+    const m = /^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.+)$/.exec(line.trim());
+    if (m) {
+      const start = Number(m[1]) * 60 + Number(m[2]) + Number((m[3] || "0").padEnd(3, "0")) / 1000;
+      const body = m[4].trim();
+      if (body) lrcLines.push({ start, text: body });
+    }
+  }
+  if (lrcLines.length > 0) {
+    lrcLines.sort((a, b) => a.start - b.start);
+    return lrcLines.map((item, i) => ({
+      start: item.start,
+      dur: i < lrcLines.length - 1 ? Math.max(0.5, lrcLines[i + 1].start - item.start) : 4,
+      text: item.text
+    }));
+  }
+
+  // Plain text lines distributed evenly
+  const plain = text
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const total = durationSec && durationSec > 0 ? durationSec : plain.length * 4;
+  const step = Math.max(1.5, total / Math.max(1, plain.length));
+  return plain.map((line, i) => ({
+    start: Number((i * step).toFixed(2)),
+    dur: Number(step.toFixed(2)),
+    text: line
+  }));
+}
+
