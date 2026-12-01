@@ -1,8 +1,8 @@
-// Timestamp: 2026-11-15 14:25
+// Timestamp: 2026-12-01 16:08
 import * as Speech from "expo-speech";
 import { createAudioPlayer, type AudioPlayer } from "expo-audio";
 
-import { API_BASE } from "@/api/client";
+import { API_BASE, buildAuthedAudioSource } from "@/api/client";
 import { getPreferences, type SpeechAccent } from "@/lib/preferences";
 import { resolveLang } from "@/lib/langDetect";
 import {
@@ -86,9 +86,11 @@ function speakViaServer(text: string, rate: number, lang: string): boolean {
 
   try {
     if (!remotePlayer) remotePlayer = createAudioPlayer();
-    remotePlayer.replace({
-      uri: `${API_BASE}/api/tts?text=${encodeURIComponent(text)}&lang=${encodeURIComponent(base)}`
-    });
+    remotePlayer.replace(
+      buildAuthedAudioSource(
+        `${API_BASE}/api/tts?text=${encodeURIComponent(text)}&lang=${encodeURIComponent(base)}`
+      )
+    );
     remotePlayer.setPlaybackRate(rate, "medium");
     remotePlayer.play();
     return true;

@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-15 08:06
+// Timestamp: 2026-12-01 16:00
 import * as SecureStore from "expo-secure-store";
 import { getPreferences } from "@/lib/preferences";
 
@@ -16,14 +16,45 @@ const KEY_ACCESS = "esponal.accessToken";
 const KEY_REFRESH = "esponal.refreshToken";
 const KEY_USER = "esponal.user";
 
+let cachedAccessToken: string | null = null;
+
+export function getCachedAccessToken(): string | null {
+  return cachedAccessToken;
+}
+
+/**
+ * 为指向本站 API（/api/tts、/api/listening/audio 等）的音频源自动注入 Bearer Header 与 ?token= 双保险，
+ * 适配全站强制登录后的原生 ExoPlayer / AVPlayer 播放鉴权。
+ */
+export function buildAuthedAudioSource(uri: string): {
+  uri: string;
+  headers?: Record<string, string>;
+} {
+  const token = cachedAccessToken;
+  if (!token || !uri.startsWith(API_BASE)) {
+    return { uri };
+  }
+  const hasTokenParam = /[?&]token=/.test(uri);
+  const authedUri = hasTokenParam
+    ? uri
+    : `${uri}${uri.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+  return {
+    uri: authedUri,
+    headers: { Authorization: `Bearer ${token}` }
+  };
+}
+
 export const tokenStore = {
   async getAccess() {
-    return SecureStore.getItemAsync(KEY_ACCESS);
+    const token = await SecureStore.getItemAsync(KEY_ACCESS);
+    cachedAccessToken = token;
+    return token;
   },
   async getRefresh() {
     return SecureStore.getItemAsync(KEY_REFRESH);
   },
   async save(accessToken: string, refreshToken: string) {
+    cachedAccessToken = accessToken;
     await Promise.all([
       SecureStore.setItemAsync(KEY_ACCESS, accessToken),
       SecureStore.setItemAsync(KEY_REFRESH, refreshToken)
@@ -46,6 +77,7 @@ export const tokenStore = {
     }
   },
   async clear() {
+    cachedAccessToken = null;
     await Promise.all([
       SecureStore.deleteItemAsync(KEY_ACCESS),
       SecureStore.deleteItemAsync(KEY_REFRESH),
@@ -154,15 +186,21 @@ export async function apiFetch<T>(
 
     const raw = errorBody?.error;
     const message =
-      typeof raw === "string"
-        ? raw
-        : typeof raw?.message === "string" && raw.message
+      typeof errorBody?.message === "string" && errorBody.message
+        ? errorBody.message
+        : typeof raw === "object" && typeof raw?.message === "string" && raw.message
           ? raw.message
-          : typeof errorBody?.message === "string" && errorBody.message
-            ? errorBody.message
+          : typeof raw === "string" && raw
+            ? raw
             : `请求失败 (${res.status})`;
     const code =
-      typeof raw === "object" && raw?.code ? raw.code : errorBody?.code;
+      typeof raw === "object" && raw?.code
+        ? raw.code
+        : typeof errorBody?.code === "string"
+          ? errorBody.code
+          : typeof raw === "string"
+            ? raw
+            : undefined;
 
     throw new ApiError(message, res.status, code);
   }

@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-16 09:10
+// Timestamp: 2026-12-01 16:08
 import {
   createContext,
   type MutableRefObject,
@@ -20,6 +20,7 @@ import {
 } from "expo-audio";
 import type { YoutubeIframeRef } from "react-native-youtube-iframe";
 
+import { buildAuthedAudioSource } from "@/api/client";
 import { getProxiedCoverUrl } from "@/api/podcasts";
 import { pushServerProgress } from "@/api/watchProgress";
 // Timestamp: 2026-11-17 16:54
@@ -246,7 +247,7 @@ export function BackgroundMediaProvider({ children }: { children: ReactNode }) {
       if (!isSameSource) {
         setPodcastLoopAnchor(null);
         try {
-          podcastPlayer.replace({ uri: track.playbackUrl });
+          podcastPlayer.replace(buildAuthedAudioSource(track.playbackUrl));
           podcastPlayer.play();
         } catch (e) {
           setPodcastAudioError(e instanceof Error ? e.message : "音频加载失败");
@@ -378,7 +379,7 @@ export function BackgroundMediaProvider({ children }: { children: ReactNode }) {
         shouldPlayInBackground: true,
         interruptionMode: "doNotMix"
       }).catch(() => {});
-      podcastPlayer.replace({ uri: activePodcast.playbackUrl });
+      podcastPlayer.replace(buildAuthedAudioSource(activePodcast.playbackUrl));
       podcastPlayer.play();
       syncLockScreen(activePodcast);
     } catch (e) {

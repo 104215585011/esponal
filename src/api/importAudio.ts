@@ -1,6 +1,6 @@
-// Timestamp: 2026-12-01 10:30
+// Timestamp: 2026-12-01 16:08
 import { Directory, File, Paths } from "expo-file-system";
-import { API_BASE, apiFetch, tokenStore } from "@/api/client";
+import { API_BASE, ApiError, apiFetch, tokenStore } from "@/api/client";
 import type { LearningLanguage } from "@/lib/preferences";
 
 export type AudioCue = {
@@ -129,6 +129,10 @@ export async function uploadAudioFileToCos(input: {
       })
     });
   } catch (err) {
+    // 业务明确拒绝（未登录 / 空间配额已满 / 文件数超限 / 上传过频 / 类型不支持）直接抛出中文提示，不走代理回退
+    if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+      throw err;
+    }
     if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
       return tryProxyFallback();
     }

@@ -1,9 +1,9 @@
-// Timestamp: 2026-11-17 16:12
+// Timestamp: 2026-12-01 16:08
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
 import * as Speech from "expo-speech";
 
-import { API_BASE } from "@/api/client";
+import { API_BASE, buildAuthedAudioSource } from "@/api/client";
 import { usePreferences } from "@/hooks/usePreferences";
 import {
   LEARNING_LANGUAGE_OPTIONS,
@@ -157,7 +157,7 @@ export function useParagraphSpeech(
 
   const playUrlChunk = useCallback(
     (uri: string) => {
-      player.replace({ uri });
+      player.replace(buildAuthedAudioSource(uri));
       try {
         player.setPlaybackRate(prefs.rate, "medium");
       } catch {
