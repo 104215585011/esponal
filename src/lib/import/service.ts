@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 21:21
+// Timestamp: 2026-12-01 20:38
 import type { ImportKind, Prisma } from "@prisma/client";
 import { normalizeLanguage } from "@/lib/languages";
 import { prisma } from "@/lib/prisma";
@@ -49,7 +49,10 @@ export async function createImportedDocument(input: {
   folder?: string | null;
   mimeType?: string | null;
   durationSec?: number | null;
+  lastPosition?: string | null;
+  transcript?: AudioTranscriptCue[] | null;
 }) {
+  const safeTranscript = Array.isArray(input.transcript) && input.transcript.length > 0 ? input.transcript : undefined;
   return prisma.importedDocument.create({
     data: {
       userId: input.userId,
@@ -59,13 +62,15 @@ export async function createImportedDocument(input: {
       ossKey: input.ossKey,
       sizeBytes: input.sizeBytes,
       inlineContent: input.inlineContent,
-      unitCount: input.unitCount ?? 0,
+      unitCount: safeTranscript ? safeTranscript.length : (input.unitCount ?? 0),
+      lastPosition: typeof input.lastPosition === "string" && input.lastPosition.trim() ? input.lastPosition.trim().slice(0, 120) : "",
       folder: normalizeFolder(input.folder),
       mimeType: input.mimeType?.trim() || null,
       durationSec:
         typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0
           ? Math.round(input.durationSec)
           : null,
+      ...(safeTranscript ? { transcript: safeTranscript as unknown as Prisma.InputJsonValue } : {}),
       status: "ready",
     },
     select: importedDocumentSelect,

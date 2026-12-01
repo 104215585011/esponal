@@ -1,5 +1,6 @@
-// Timestamp: 2026-12-01 15:25
+// Timestamp: 2026-12-01 20:38
 import { findAdminUser } from "@/lib/admin";
+import type { Plan } from "@/lib/credits/config";
 import { activePlan } from "@/lib/credits/runtime";
 import { prisma } from "@/lib/prisma";
 
@@ -12,36 +13,88 @@ function readPositiveIntEnv(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+export type StorageQuotaTier = "admin" | "ultra" | "premium" | "free";
+
+export type PlanStorageLimits = {
+  tier: StorageQuotaTier;
+  tierLabel: string;
+  unlimited: boolean;
+  /** null means unlimited bytes (admin only). */
+  maxBytes: number | null;
+  /** null means unlimited file count (ultra & admin). */
+  maxFiles: number | null;
+};
+
+export type StorageQuotaSummary = PlanStorageLimits & {
+  usedBytes: number;
+  usedFiles: number;
+};
+
 export type StorageQuotaCheckResult = {
   allowed: boolean;
   reason?: "storage_quota_exceeded" | "file_count_exceeded";
   message?: string;
   usedBytes: number;
-  maxBytes: number;
+  maxBytes: number | null;
   usedFiles: number;
-  maxFiles: number;
+  maxFiles: number | null;
 };
 
-function formatMb(bytes: number): string {
-  return `${(bytes / MB).toFixed(1)} MB`;
-}
-
-export async function checkUserImportStorageQuota(
-  userId: string,
-  incomingBytes: number
-): Promise<StorageQuotaCheckResult> {
-  const admin = await findAdminUser(userId).catch(() => null);
-  if (admin) {
+export function getQuotaLimitsForPlan(plan: Plan, isAdmin = false): PlanStorageLimits {
+  if (isAdmin) {
     return {
-      allowed: true,
-      usedBytes: 0,
-      maxBytes: Number.MAX_SAFE_INTEGER,
-      usedFiles: 0,
-      maxFiles: Number.MAX_SAFE_INTEGER,
+      tier: "admin",
+      tierLabel: "管理员",
+      unlimited: true,
+      maxBytes: null,
+      maxFiles: null,
     };
   }
 
-  const [user, usage] = await Promise.all([
+  if (plan === "ultra_m" || plan === "ultra_y" || plan === "lifetime_ultra") {
+    const ultraMb = readPositiveIntEnv("IMPORT_QUOTA_ULTRA_MB", 5120); // 5 GB
+    return {
+      tier: "ultra",
+      tierLabel: "高级会员",
+      unlimited: false,
+      maxBytes: ultraMb * MB,
+      maxFiles: null, // 高级付费用户不限文件数
+    };
+  }
+
+  if (plan === "premium_m" || plan === "premium_y" || plan === "lifetime_premium") {
+    const premiumMb = readPositiveIntEnv("IMPORT_QUOTA_PREMIUM_MB", 2048); // 2 GB
+    const premiumFiles = readPositiveIntEnv("IMPORT_QUOTA_PREMIUM_FILES", 1000);
+    return {
+      tier: "premium",
+      tierLabel: "标准会员",
+      unlimited: false,
+      maxBytes: premiumMb * MB,
+      maxFiles: premiumFiles,
+    };
+  }
+
+  const freeMb = readPositiveIntEnv("IMPORT_QUOTA_FREE_MB", 300); // 300 MB
+  const freeFiles = readPositiveIntEnv("IMPORT_QUOTA_FREE_FILES", 200);
+  return {
+    tier: "free",
+    tierLabel: "免费版",
+    unlimited: false,
+    maxBytes: freeMb * MB,
+    maxFiles: freeFiles,
+  };
+}
+
+function formatCapacity(bytes: number): string {
+  if (bytes >= 1024 * MB) {
+    return `${(bytes / (1024 * MB)).toFixed(bytes % (1024 * MB) === 0 ? 0 : 2)} GB`;
+  }
+  return `${(bytes / MB).toFixed(1)} MB`;
+}
+
+export async function getUserImportStorageQuotaSummary(userId: string): Promise<StorageQuotaSummary> {
+  const [admin, user, usage] = await Promise.all([
+    findAdminUser(userId).catch(() => null),
     prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -59,52 +112,62 @@ export async function checkUserImportStorageQuota(
     }),
   ]);
 
-  const currentPlan = user ? activePlan(user) : "free";
-  const isPaid = currentPlan !== "free";
+  const currentPlan: Plan = user ? activePlan(user) : "free";
+  const limits = getQuotaLimitsForPlan(currentPlan, Boolean(admin));
 
-  const maxBytes =
-    readPositiveIntEnv(
-      isPaid ? "IMPORT_QUOTA_PAID_MB" : "IMPORT_QUOTA_FREE_MB",
-      isPaid ? 1024 : 100
-    ) * MB;
-  const maxFiles = readPositiveIntEnv(
-    isPaid ? "IMPORT_QUOTA_PAID_FILES" : "IMPORT_QUOTA_FREE_FILES",
-    isPaid ? 500 : 50
-  );
+  return {
+    ...limits,
+    usedBytes: usage._sum.sizeBytes ?? 0,
+    usedFiles: usage._count.id ?? 0,
+  };
+}
 
-  const usedBytes = usage._sum.sizeBytes ?? 0;
-  const usedFiles = usage._count.id ?? 0;
-  const safeIncoming = Number.isFinite(incomingBytes) && incomingBytes > 0 ? incomingBytes : 0;
-
-  if (usedFiles + 1 > maxFiles) {
+export async function checkUserImportStorageQuota(
+  userId: string,
+  incomingBytes: number
+): Promise<StorageQuotaCheckResult> {
+  const summary = await getUserImportStorageQuotaSummary(userId);
+  if (summary.unlimited) {
     return {
-      allowed: false,
-      reason: "file_count_exceeded",
-      message: `云端文件数量已达上限（${usedFiles}/${maxFiles}），请先删除旧文件后再上传`,
-      usedBytes,
-      maxBytes,
-      usedFiles,
-      maxFiles,
+      allowed: true,
+      usedBytes: summary.usedBytes,
+      maxBytes: null,
+      usedFiles: summary.usedFiles,
+      maxFiles: null,
     };
   }
 
-  if (usedBytes + safeIncoming > maxBytes) {
+  const safeIncoming = Number.isFinite(incomingBytes) && incomingBytes > 0 ? incomingBytes : 0;
+
+  if (summary.maxFiles !== null && summary.usedFiles + 1 > summary.maxFiles) {
+    return {
+      allowed: false,
+      reason: "file_count_exceeded",
+      message: `云端文件数量已达上限（${summary.usedFiles}/${summary.maxFiles}），请移出部分云端文件或升级方案`,
+      usedBytes: summary.usedBytes,
+      maxBytes: summary.maxBytes,
+      usedFiles: summary.usedFiles,
+      maxFiles: summary.maxFiles,
+    };
+  }
+
+  if (summary.maxBytes !== null && summary.usedBytes + safeIncoming > summary.maxBytes) {
     return {
       allowed: false,
       reason: "storage_quota_exceeded",
-      message: `云端空间不足（已用 ${formatMb(usedBytes)} / ${formatMb(maxBytes)}），请先删除旧文件或升级方案`,
-      usedBytes,
-      maxBytes,
-      usedFiles,
-      maxFiles,
+      message: `云端空间不足（已用 ${formatCapacity(summary.usedBytes)} / ${formatCapacity(summary.maxBytes)}），请将部分文件移出云端或升级方案`,
+      usedBytes: summary.usedBytes,
+      maxBytes: summary.maxBytes,
+      usedFiles: summary.usedFiles,
+      maxFiles: summary.maxFiles,
     };
   }
 
   return {
     allowed: true,
-    usedBytes,
-    maxBytes,
-    usedFiles,
-    maxFiles,
+    usedBytes: summary.usedBytes,
+    maxBytes: summary.maxBytes,
+    usedFiles: summary.usedFiles,
+    maxFiles: summary.maxFiles,
   };
 }

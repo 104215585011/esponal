@@ -1,11 +1,30 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 20:38
 "use client";
 
 import Link from "next/link";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ADMIN_FEATURES } from "@/lib/admin-input";
 
-type UserRow = { id: string; name: string | null; email: string | null; plan: string; planExpiresAt: string | null; creditBalanceMinor: number; featurePolicies: { feature: string; enabled: boolean; dailyLimit: number | null }[] };
+type UserRow = {
+  id: string;
+  name: string | null;
+  email: string | null;
+  plan: string;
+  planExpiresAt: string | null;
+  creditBalanceMinor: number;
+  featurePolicies: { feature: string; enabled: boolean; dailyLimit: number | null }[];
+  storageUsedBytes?: number;
+  storageUsedFiles?: number;
+  storageMaxBytes?: number | null;
+  storageMaxFiles?: number | null;
+  storageUnlimited?: boolean;
+};
+type StorageTotals = { totalBytes: number; totalFiles: number };
+function formatStorageBytes(bytes?: number | null) {
+  if (bytes == null) return "不限";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
 type Usage = {
   since: string | null;
   groups: { provider: string; feature: string; origin: string; outcome: string; unit: string | null; _count: { _all: number }; _sum: { units: number | null } }[];
@@ -39,6 +58,7 @@ export function AdminDashboard() {
   const [usageUser, setUsageUser] = useState<UserRow | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [users, setUsers] = useState<UserRow[]>([]);
+  const [storageTotals, setStorageTotals] = useState<StorageTotals | null>(null);
   const [actions, setActions] = useState<Audit[]>([]);
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
@@ -55,7 +75,7 @@ export function AdminDashboard() {
     setError("");
     const path = `?view=${view}&period=${period}&q=${encodeURIComponent(query)}&userId=${encodeURIComponent(usageUser?.id ?? "")}`;
     const pending = view === "usage" ? request<Usage>(path).then((data) => { if (active) setUsage(data); }) :
-      view === "users" ? request<{ users: UserRow[] }>(path).then((data) => { if (active) setUsers(data.users); }) :
+      view === "users" ? request<{ users: UserRow[]; storageTotals?: StorageTotals }>(path).then((data) => { if (active) { setUsers(data.users); setStorageTotals(data.storageTotals ?? null); } }) :
       request<{ actions: Audit[] }>(path).then((data) => { if (active) setActions(data.actions); });
     pending.catch((err: Error) => { if (active) setError(err.message); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -128,6 +148,11 @@ export function AdminDashboard() {
           </>}
         </>}
         {view === "users" && <>
+          {storageTotals && (
+            <p className="mb-4 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-sm text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+              全站云端文件总占用：<strong>{formatStorageBytes(storageTotals.totalBytes)}</strong>（共 <strong>{storageTotals.totalFiles}</strong> 个云端文件）
+            </p>
+          )}
           <form className="flex max-w-lg gap-2" onSubmit={(e) => { e.preventDefault(); setSelected(""); setQuery(search); setRefresh((value) => value + 1); }}>
             <input className={field} type="search" aria-label="邮箱或姓名" placeholder="邮箱或姓名" value={search} onChange={(e) => setSearch(e.target.value)} />
             <button className={primary}>搜索</button>
@@ -135,7 +160,10 @@ export function AdminDashboard() {
           <div className="mt-5 grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
             <ul className="divide-y divide-zinc-200 dark:divide-zinc-800">
               {users.map((item) => <li key={item.id}><button onClick={() => setSelected(item.id)} aria-pressed={selected === item.id} className="w-full rounded px-3 py-3 text-left aria-pressed:bg-brand-100 dark:aria-pressed:bg-brand-950">
-                <span className="block font-semibold">{item.email || item.name || item.id}</span><span className="text-zinc-500">{item.plan} · {item.creditBalanceMinor / 100} 积分</span>
+                <span className="block font-semibold">{item.email || item.name || item.id}</span>
+                <span className="block text-zinc-500">
+                  {item.plan} · {item.creditBalanceMinor / 100} 积分 · 云端 {formatStorageBytes(item.storageUsedBytes ?? 0)} / {item.storageUnlimited ? "不限" : formatStorageBytes(item.storageMaxBytes)}（{item.storageUsedFiles ?? 0}{item.storageMaxFiles ? `/${item.storageMaxFiles}` : ""} 文件）
+                </span>
               </button></li>)}
               {!loading && !users.length && <li className="py-3 text-zinc-500">没有找到用户。</li>}
             </ul>
@@ -203,7 +231,9 @@ function UserForm({ user, busy, save, onUsage }: { user: UserRow; busy: boolean;
   }
   return <section className="rounded-xl border border-zinc-200 p-5 dark:border-zinc-800">
     <h2 className="break-words text-lg font-semibold">{user.email || user.name || user.id}</h2>
-    <p className="my-2 text-zinc-500">{user.plan} · {user.creditBalanceMinor / 100} 积分 · 到期 {date(user.planExpiresAt)}</p>
+    <p className="my-2 text-zinc-500">
+      {user.plan} · {user.creditBalanceMinor / 100} 积分 · 到期 {date(user.planExpiresAt)} · 云端空间 {formatStorageBytes(user.storageUsedBytes ?? 0)} / {user.storageUnlimited ? "不限" : formatStorageBytes(user.storageMaxBytes)}（{user.storageUsedFiles ?? 0}{user.storageMaxFiles ? `/${user.storageMaxFiles}` : ""} 个文件）
+    </p>
     <button type="button" className={secondary} onClick={onUsage}>查看该用户用量</button>
     <form onSubmit={submit} className="mt-5 grid gap-3">
       <label>操作<select className={field} value={action} onChange={(e) => setAction(e.target.value)}>

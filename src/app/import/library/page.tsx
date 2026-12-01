@@ -1,13 +1,15 @@
-// Timestamp: 2026-11-30 23:34
+// Timestamp: 2026-12-01 20:50
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ArrowLeft, FileText, Headphones } from "lucide-react";
 import { getServerSession } from "next-auth";
 import { SiteHeader } from "@/app/components/web/SiteHeader";
 import { getAuthOptions } from "@/lib/auth";
+import { getUserImportStorageQuotaSummary } from "@/lib/import/quota";
 import { listImportedDocumentsForUser } from "@/lib/import/service";
 import { AudioAlbumShelf, type AudioAlbumGroup } from "./AudioAlbumShelf";
 import { ImportDeleteButton } from "./ImportDeleteButton";
+import { UnifiedFolderBookshelf, type CloudShelfDocument } from "./UnifiedFolderBookshelf";
 
 export const dynamic = "force-dynamic";
 
@@ -104,10 +106,35 @@ export default async function ImportLibraryPage() {
     redirect("/auth/sign-in?callbackUrl=/import/library");
   }
 
-  const documents = await listImportedDocumentsForUser(userId);
-  const audioDocs = documents.filter((document) => document.status !== "failed" && document.kind === "audio");
-  const audioAlbums = groupAudioByFolder(audioDocs);
-  const groups = groupImportedDocuments(documents);
+  const [documents, storageQuota] = await Promise.all([
+    listImportedDocumentsForUser(userId),
+    getUserImportStorageQuotaSummary(userId),
+  ]);
+  const failedGroups = groupImportedDocuments(documents).filter((group) => group.key === "failed");
+  const cloudShelfDocs: CloudShelfDocument[] = documents
+    .filter((document) => document.status !== "failed")
+    .map((doc) => ({
+      id: doc.id,
+      title: doc.title,
+      kind: doc.kind,
+      status: doc.status,
+      failReason: doc.failReason,
+      sizeBytes: doc.sizeBytes,
+      unitCount: doc.unitCount,
+      lastPosition: doc.lastPosition,
+      folder: doc.folder,
+      mimeType: doc.mimeType,
+      durationSec: doc.durationSec,
+      language: doc.language,
+      updatedAtIso: doc.updatedAt.toISOString(),
+    }));
+  void groupAudioByFolder;
+  void formatKind;
+  void formatSize;
+  void progressWidth;
+  void AudioAlbumShelf;
+  void FileText;
+  void Headphones;
 
   return (
     <main className="min-h-screen bg-app pb-24">
@@ -128,111 +155,41 @@ export default async function ImportLibraryPage() {
             我的导入库
           </h1>
           <p className="mt-1.5 max-w-2xl text-sm leading-6 text-zinc-500">
-            管理你导入的教材音频、PDF 与 EPUB。音频支持按专辑分组精听、断点续播与双端字幕同步。
+            导入的文件与单级文件夹默认保存在本机（不占云端空间）；你可以随时将任意文件一键加入云端实现跨设备同步，或移出云端释放空间。
           </p>
         </header>
 
-        {documents.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-zinc-200 bg-white p-8 text-center shadow-card">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-brand-50 text-brand-600">
-              <FileText className="h-6 w-6" aria-hidden />
-            </div>
-            <h2 className="mt-4 text-base font-semibold text-zinc-900">还没有导入内容</h2>
-            <p className="mt-1 text-sm text-zinc-500">从导入入口上传教材音频、EPUB 或 PDF 后，会在这里出现。</p>
-          </div>
-        ) : (
-          <div className="space-y-8">
-            {audioAlbums.length > 0 ? (
-              <section>
-                <div className="mb-4 flex items-end justify-between gap-3">
-                  <div>
-                    <h2 className="flex items-center gap-2 text-base font-bold text-zinc-900">
-                      <Headphones className="h-4 w-4 text-brand-600" aria-hidden />
-                      音频精听
-                    </h2>
-                    <p className="mt-1 text-xs leading-5 text-zinc-500">
-                      按教材 / 专辑归组，支持盲听、单句循环、AI 双语字幕与点击查词。
+        <UnifiedFolderBookshelf
+          userId={userId}
+          initialCloudDocuments={cloudShelfDocs}
+          initialQuota={storageQuota}
+        />
+
+        {failedGroups.map((group) => (
+          <section className="mt-8" key={group.key}>
+            <h2 className="mb-3 text-base font-bold text-zinc-900">{group.title}</h2>
+            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 lg:grid-cols-3">
+              {group.documents.map((document) => (
+                <article
+                  className="relative flex min-h-[120px] flex-col gap-2 rounded-2xl border border-red-200 bg-red-50/30 p-4 shadow-card hover:border-brand-300"
+                  key={document.id}
+                >
+                  <div className="absolute right-4 top-4">
+                    <ImportDeleteButton documentId={document.id} title={document.title} tone="danger" />
+                  </div>
+                  <div className="pr-12">
+                    <Link className="font-display text-base font-bold text-zinc-900 line-clamp-2" href={`/import/${document.id}`}>
+                      {document.title}
+                    </Link>
+                    <p className="mt-1 text-xs font-medium text-red-500">
+                      {document.status === "failed" ? (document.failReason ?? "导入失败") : formatSize(document.sizeBytes)}
                     </p>
                   </div>
-                  <span className="rounded-full bg-brand-50 px-2.5 py-1 text-[11px] font-semibold text-brand-700">
-                    {audioDocs.length} 条音频
-                  </span>
-                </div>
-
-                <AudioAlbumShelf albums={audioAlbums} />
-              </section>
-            ) : null}
-
-            {groups.map((group) => (
-              <section key={group.key}>
-                <div className="mb-3 flex items-end justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-bold text-zinc-900">{group.title}</h2>
-                    <p className="mt-1 text-xs leading-5 text-zinc-500">{group.description}</p>
-                  </div>
-                  <span className="rounded-full bg-zinc-100 px-2.5 py-1 text-[11px] font-semibold text-zinc-500">
-                    {group.documents.length}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 md:gap-4 lg:grid-cols-3">
-                  {group.documents.map((document) => {
-                    if (document.status === "failed") {
-                      return (
-                        <article
-                          className="relative flex min-h-[156px] flex-col gap-3 rounded-2xl border border-red-200 bg-red-50/30 p-4 shadow-card transition-all active:scale-[0.98] md:p-5"
-                          key={document.id}
-                        >
-                          <div className="absolute right-4 top-4">
-                            <ImportDeleteButton documentId={document.id} title={document.title} tone="danger" />
-                          </div>
-                          <div className="pr-12">
-                            <h3 className="font-display text-lg font-bold text-zinc-900 line-clamp-2">
-                              {document.title}
-                            </h3>
-                            <p className="mt-2 text-sm font-medium text-red-500">
-                              {document.failReason ?? "导入失败"}
-                            </p>
-                          </div>
-                        </article>
-                      );
-                    }
-
-                    return (
-                      <article className="relative" key={document.id}>
-                        <Link
-                          className="flex min-h-[178px] flex-col gap-3 overflow-hidden rounded-2xl border border-zinc-200 bg-white p-4 pr-14 shadow-card transition-all hover:border-brand-300 active:scale-[0.98] md:p-5 md:pr-14 md:hover:-translate-y-[2px] md:hover:shadow-elevated"
-                          href={`/import/${document.id}`}
-                        >
-                          <h3 className="font-display text-lg font-bold text-zinc-900 line-clamp-2">
-                            {document.title}
-                          </h3>
-                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-zinc-500">
-                            <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-medium text-zinc-600">
-                              {formatKind(document.kind)}
-                            </span>
-                            <span>{formatSize(document.sizeBytes)}</span>
-                            {document.unitCount > 0 ? <span>{document.unitCount} 页</span> : null}
-                            {document.lastPosition ? <span>已保存进度</span> : null}
-                          </div>
-                          <p className="line-clamp-2 text-sm leading-6 text-zinc-500">
-                            点击继续阅读。原件从 COS 安全加载，进度会自动保存。
-                          </p>
-                          <div className="mt-auto h-1 overflow-hidden rounded-full bg-zinc-100">
-                            <div className="h-full rounded-full bg-brand-500" style={{ width: progressWidth(document) }} />
-                          </div>
-                        </Link>
-                        <div className="absolute right-4 top-4">
-                          <ImportDeleteButton documentId={document.id} title={document.title} />
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              </section>
-            ))}
-          </div>
-        )}
+                </article>
+              ))}
+            </div>
+          </section>
+        ))}
       </section>
     </main>
   );

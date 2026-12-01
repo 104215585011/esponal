@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-15 02:40
+// Timestamp: 2026-12-01 20:52
 "use client";
 
 import { useEffect, useRef, useState } from "react";
@@ -17,6 +17,7 @@ export type EpubChapter = {
 type EpubReaderProps = {
   documentId: string;
   title: string;
+  localBlob?: Blob | null;
   chapterIndex: number;
   pageInChapter: number;
   setChapterCount: (count: number) => void;
@@ -81,6 +82,7 @@ async function createEpubBook(source: string) {
 export function EpubReader({
   documentId,
   title,
+  localBlob,
   pageInChapter,
   setChapterCount,
   setChapterIndex,
@@ -107,12 +109,16 @@ export function EpubReader({
       setError("");
       setRenditionReady(false);
       try {
-        const response = await fetch(`/api/import/${documentId}/file`, { cache: "no-store", credentials: "same-origin" });
-        if (!response.ok) throw new Error(`EPUB file failed: ${response.status}`);
-        const buffer = await response.arrayBuffer();
-        if (buffer.byteLength === 0) throw new Error("EPUB file empty");
+        if (localBlob) {
+          objectUrl = URL.createObjectURL(localBlob);
+        } else {
+          const response = await fetch(`/api/import/${documentId}/file`, { cache: "no-store", credentials: "same-origin" });
+          if (!response.ok) throw new Error(`EPUB file failed: ${response.status}`);
+          const buffer = await response.arrayBuffer();
+          if (buffer.byteLength === 0) throw new Error("EPUB file empty");
 
-        objectUrl = URL.createObjectURL(new Blob([buffer], { type: "application/epub+zip" }));
+          objectUrl = URL.createObjectURL(new Blob([buffer], { type: "application/epub+zip" }));
+        }
         book = await createEpubBook(objectUrl);
         if (cancelled) return;
 

@@ -1,7 +1,11 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 20:38
 import { Prisma } from "@prisma/client";
+import { activePlan } from "@/lib/credits/runtime";
+import { getQuotaLimitsForPlan } from "@/lib/import/quota";
 import { prisma } from "@/lib/prisma";
 import { adminDayStart, parseAdminChange } from "@/lib/admin-input";
+
+const OWNER_EMAIL = "easternwang123@gmail.com";
 
 const quotaUnits: Record<string, string> = {
   supadata: "credits", youtube: "units", youtube_search: "search_calls", deepseek: "tokens",
@@ -9,20 +13,65 @@ const quotaUnits: Record<string, string> = {
 };
 
 const userFields = {
-  id: true, name: true, email: true, plan: true, planExpiresAt: true,
+  id: true, name: true, email: true, plan: true, creditSource: true, planExpiresAt: true, lastRefillAt: true,
   creditBalanceMinor: true, featurePolicies: true
 } satisfies Prisma.UserSelect;
 
 export async function readAdminUsers(query: string) {
-  return prisma.user.findMany({
-    where: query ? { OR: [
-      { email: { contains: query, mode: "insensitive" } },
-      { name: { contains: query, mode: "insensitive" } }
-    ] } : undefined,
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: 30,
-    select: userFields
-  });
+  const [users, perUserStorage, totalStorage] = await Promise.all([
+    prisma.user.findMany({
+      where: query ? { OR: [
+        { email: { contains: query, mode: "insensitive" } },
+        { name: { contains: query, mode: "insensitive" } }
+      ] } : undefined,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: 30,
+      select: userFields
+    }),
+    prisma.importedDocument.groupBy({
+      by: ["userId"],
+      _sum: { sizeBytes: true },
+      _count: { id: true },
+    }),
+    prisma.importedDocument.aggregate({
+      _sum: { sizeBytes: true },
+      _count: { id: true },
+    }),
+  ]);
+
+  const storageMap = new Map(
+    perUserStorage.map((row) => [
+      row.userId,
+      { bytes: row._sum.sizeBytes ?? 0, files: row._count.id ?? 0 },
+    ])
+  );
+
+  return {
+    users: users.map((u) => {
+      const usage = storageMap.get(u.id) ?? { bytes: 0, files: 0 };
+      const isAdmin = u.email?.trim().toLowerCase() === OWNER_EMAIL;
+      const plan = activePlan({
+        plan: u.plan,
+        creditSource: u.creditSource,
+        creditBalanceMinor: u.creditBalanceMinor,
+        planExpiresAt: u.planExpiresAt,
+        lastRefillAt: u.lastRefillAt,
+      });
+      const limits = getQuotaLimitsForPlan(plan, isAdmin);
+      return {
+        ...u,
+        storageUsedBytes: usage.bytes,
+        storageUsedFiles: usage.files,
+        storageMaxBytes: limits.maxBytes,
+        storageMaxFiles: limits.maxFiles,
+        storageUnlimited: limits.unlimited,
+      };
+    }),
+    storageTotals: {
+      totalBytes: totalStorage._sum.sizeBytes ?? 0,
+      totalFiles: totalStorage._count.id ?? 0,
+    },
+  };
 }
 
 export async function readAdminUsage(period: "day" | "month", userId: string | null) {

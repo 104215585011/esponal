@@ -1,6 +1,7 @@
-// Timestamp: 2026-11-15 15:08
+// Timestamp: 2026-12-01 20:38
 import { NextResponse } from "next/server";
 import { getAuthedUserId } from "@/lib/api-auth";
+import { getUserImportStorageQuotaSummary } from "@/lib/import/quota";
 import { listImportedDocumentsForUser } from "@/lib/import/service";
 import { resolveRequestLanguage } from "@/lib/languages";
 
@@ -22,7 +23,10 @@ export async function GET(request: Request) {
         searchParams.get("lang") ?? searchParams.get("language"),
         userId
       );
-  const documents = await listImportedDocumentsForUser(userId, language);
+  const [documents, storageQuota] = await Promise.all([
+    listImportedDocumentsForUser(userId, language),
+    getUserImportStorageQuotaSummary(userId),
+  ]);
 
-  return NextResponse.json({ documents });
+  return NextResponse.json({ documents, storageQuota });
 }

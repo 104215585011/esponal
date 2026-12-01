@@ -4,7 +4,7 @@ import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getAuthedUserId } from "@/lib/api-auth";
 import { getAuthOptions } from "@/lib/auth";
-import { inferAudioMimeType } from "@/lib/import/audio-subtitles";
+import { inferAudioMimeType, sanitizeTranscriptCues } from "@/lib/import/audio-subtitles";
 import { checkUserImportStorageQuota } from "@/lib/import/quota";
 import { createImportedDocument } from "@/lib/import/service";
 import { resolveRequestLanguage } from "@/lib/languages";
@@ -35,6 +35,8 @@ export async function POST(request: Request) {
     mimeType?: unknown;
     durationSec?: unknown;
     language?: unknown;
+    lastPosition?: unknown;
+    transcript?: unknown;
   };
   try {
     body = await request.json();
@@ -93,6 +95,9 @@ export async function POST(request: Request) {
     );
   }
 
+  const transcript = Array.isArray(body.transcript) ? sanitizeTranscriptCues(body.transcript) : null;
+  const lastPosition = typeof body.lastPosition === "string" ? body.lastPosition.trim() : null;
+
   const document = await createImportedDocument({
     userId,
     language,
@@ -104,6 +109,8 @@ export async function POST(request: Request) {
     folder,
     mimeType,
     durationSec,
+    lastPosition,
+    transcript,
   });
 
   return NextResponse.json({ document });

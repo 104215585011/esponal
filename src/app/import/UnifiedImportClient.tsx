@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 23:13
+// Timestamp: 2026-12-01 20:58
 "use client";
 
 import { useRef, useState } from "react";
@@ -6,13 +6,25 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   CirclePlay as Youtube,
+  Cloud,
   FileText,
+  FolderPlus,
+  HardDrive,
   Headphones,
   Loader2,
   UploadCloud,
   X
 } from "lucide-react";
+import { filterSingleLevelFolderFiles } from "@/lib/import/folder-filter";
+import { saveLocalImportFile } from "@/lib/import/local-store";
+import type { StorageQuotaSummary } from "@/lib/import/quota";
 import { uploadImportedDocument } from "@/lib/import/upload-client";
+
+function formatQuotaSize(bytes: number | null) {
+  if (bytes === null) return "不限";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
 
 type UrlImportResponse = {
   redirect?: string;
@@ -41,17 +53,26 @@ function formatAudioUploadErrorHint(reason: string): string {
   return `原因：${reason || "请确认格式为 MP3/M4A/WAV/OGG 且 ≤100MB"}`;
 }
 
-export function UnifiedImportClient() {
+export function UnifiedImportClient({
+  userId,
+  storageQuota,
+}: {
+  userId?: string;
+  storageQuota?: StorageQuotaSummary;
+} = {}) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const audioAbortRef = useRef<AbortController | null>(null);
   const [url, setUrl] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [audioFolder, setAudioFolder] = useState("");
+  const [saveToCloud] = useState(false);
   const [urlSubmitting, setUrlSubmitting] = useState(false);
   const [fileSubmitting, setFileSubmitting] = useState(false);
   const [audioSubmitting, setAudioSubmitting] = useState(false);
+  const [folderSubmitting, setFolderSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [audioBatchLabel, setAudioBatchLabel] = useState("");
   const [audioStageLabel, setAudioStageLabel] = useState("");
@@ -96,20 +117,113 @@ export function UnifiedImportClient() {
     setUploadProgress(0);
     setStatus(null);
     try {
+      if (userId && !saveToCloud) {
+        const saved = await saveLocalImportFile({ userId, file });
+        setUploadProgress(100);
+        router.push(`/import/local/${saved.id}`);
+        return;
+      }
       await uploadImportedDocument({
         file,
         onProgress: setUploadProgress,
       });
       router.push("/import/library");
-    } catch {
-      setStatus({ tone: "error", message: "上传失败，请确认文件格式与大小。" });
+    } catch (err) {
+      setStatus({
+        tone: "error",
+        message: err instanceof Error && err.message ? err.message : "上传失败，请确认文件格式与大小。",
+      });
     } finally {
       setFileSubmitting(false);
     }
   }
 
+  async function submitLocalFolder(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return;
+    if (!userId) {
+      setStatus({ tone: "error", message: "请先登录后再导入文件夹。" });
+      return;
+    }
+    setFolderSubmitting(true);
+    setStatus(null);
+    try {
+      const filtered = filterSingleLevelFolderFiles(Array.from(fileList));
+      if (filtered.accepted.length === 0) {
+        const extra =
+          filtered.skippedNested > 0
+            ? `（已跳过 ${filtered.skippedNested} 个子文件夹内文件，仅识别单级文件夹）`
+            : "";
+        setStatus({ tone: "error", message: `该文件夹内未找到可识别的音频、PDF 或 EPUB 文件${extra}` });
+        return;
+      }
+
+      for (const entry of filtered.accepted) {
+        await saveLocalImportFile({
+          userId,
+          file: entry.file,
+          kind: entry.kind,
+          folder: filtered.folderName,
+        });
+      }
+
+      const skippedHint =
+        filtered.skippedNested > 0
+          ? `（已忽略 ${filtered.skippedNested} 个子文件夹内文件）`
+          : "";
+      setStatus({
+        tone: "neutral",
+        message: `已将「${filtered.folderName || "文件夹"}」中的 ${filtered.accepted.length} 个文件保存到本机书架${skippedHint}，不占云端空间。`,
+        showLibraryLink: true,
+      });
+    } catch (err) {
+      setStatus({
+        tone: "error",
+        message: err instanceof Error ? err.message : "导入文件夹失败，请重试。",
+      });
+    } finally {
+      setFolderSubmitting(false);
+      if (folderInputRef.current) folderInputRef.current.value = "";
+    }
+  }
+
   async function submitAudioFiles(files: File[]) {
     if (files.length === 0) return;
+
+    if (userId && !saveToCloud) {
+      setAudioSubmitting(true);
+      setUploadProgress(0);
+      setStatus(null);
+      try {
+        let lastLocalId: string | null = null;
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          setAudioBatchLabel(`正在保存到本机 ${i + 1} / ${files.length} · ${file.name}`);
+          const saved = await saveLocalImportFile({
+            userId,
+            file,
+            kind: "audio",
+            folder: audioFolder.trim() || null,
+          });
+          lastLocalId = saved.id;
+          setUploadProgress(Math.round(((i + 1) / files.length) * 100));
+        }
+        if (files.length === 1 && lastLocalId) {
+          router.push(`/import/local/${lastLocalId}`);
+        } else {
+          router.push("/import/library");
+        }
+      } catch (err) {
+        setStatus({
+          tone: "error",
+          message: err instanceof Error ? err.message : "保存到本机失败，请重试。",
+        });
+      } finally {
+        setAudioSubmitting(false);
+        setAudioBatchLabel("");
+        if (audioInputRef.current) audioInputRef.current.value = "";
+      }
+      return;
+    }
 
     const controller = new AbortController();
     audioAbortRef.current = controller;
@@ -251,7 +365,7 @@ export function UnifiedImportClient() {
     }
   }
 
-  const busy = urlSubmitting || fileSubmitting || audioSubmitting;
+  const busy = urlSubmitting || fileSubmitting || audioSubmitting || folderSubmitting;
 
   return (
     <section className="max-w-2xl mx-auto mt-10 bg-white border border-zinc-200 rounded-[32px] p-10 shadow-elevated">
@@ -261,8 +375,55 @@ export function UnifiedImportClient() {
         </div>
         <h1 className="mt-5 text-3xl font-bold tracking-normal text-zinc-950">统一导入引擎</h1>
         <p className="mt-3 text-sm leading-6 text-zinc-500">
-          将视频、电子书、PDF 与本地教材音频转化为可交互的双语学习材料。
+          导入的文件和单级文件夹默认保存在本机（不占云端空间），需要多设备同步时可在书架一键加入云端。
         </p>
+      </div>
+
+      {storageQuota ? (
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-zinc-200 bg-zinc-50/80 px-4 py-3 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-700">
+            <Cloud className="h-4 w-4 text-brand-600" aria-hidden />
+            云端空间（{storageQuota.tierLabel}）：
+            {formatQuotaSize(storageQuota.usedBytes)} / {storageQuota.unlimited ? "不限" : formatQuotaSize(storageQuota.maxBytes)}
+          </span>
+          <span className="inline-flex items-center gap-1 text-zinc-500">
+            <HardDrive className="h-3.5 w-3.5" aria-hidden />
+            默认存入本机 · 0 云端消耗
+          </span>
+        </div>
+      ) : null}
+
+      <div className="mt-4 rounded-[24px] border border-brand-200 bg-brand-50/50 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
+              <FolderPlus className="h-4 w-4 text-brand-600" aria-hidden />
+              导入单级文件夹（自动识别音频 + 文档）
+            </p>
+            <p className="mt-0.5 text-xs text-zinc-500">
+              在书架创建同名文件夹，点开即可混合阅览 PDF/EPUB 与精听音频（仅识别顶层文件，忽略嵌套子文件夹）。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => folderInputRef.current?.click()}
+            className="inline-flex h-10 items-center gap-1.5 rounded-full bg-brand-600 px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-brand-700 disabled:opacity-50"
+          >
+            {folderSubmitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <FolderPlus className="h-3.5 w-3.5" aria-hidden />}
+            {folderSubmitting ? "导入中…" : "选择文件夹"}
+          </button>
+        </div>
+        <input
+          ref={folderInputRef}
+          className="hidden"
+          multiple
+          type="file"
+          // @ts-expect-error webkitdirectory is standard for folder selection
+          webkitdirectory=""
+          directory=""
+          onChange={(event) => void submitLocalFolder(event.target.files)}
+        />
       </div>
 
       <div className="mt-8 grid gap-4 md:grid-cols-2">

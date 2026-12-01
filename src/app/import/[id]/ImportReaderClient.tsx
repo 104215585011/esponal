@@ -1,4 +1,4 @@
-// Timestamp: 2026-06-11 10:15
+// Timestamp: 2026-12-01 20:52
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type TouchEvent } from "react";
@@ -20,6 +20,8 @@ type ImportReaderClientProps = {
   kind: "epub" | "pdf";
   unitCount: number;
   lastPosition: string;
+  localBlob?: Blob | null;
+  onSaveLocalProgress?: (patch: { lastPosition: string; unitCount?: number }) => void;
 };
 
 const PAPER_CLASS: Record<ImportReaderSettings["paper"], string> = {
@@ -38,7 +40,15 @@ function loadStoredReaderSettings() {
   }
 }
 
-export function ImportReaderClient({ documentId, title, kind, unitCount, lastPosition }: ImportReaderClientProps) {
+export function ImportReaderClient({
+  documentId,
+  title,
+  kind,
+  unitCount,
+  lastPosition,
+  localBlob,
+  onSaveLocalProgress,
+}: ImportReaderClientProps) {
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const [readerUrl, setReaderUrl] = useState("");
   const [loading, setLoading] = useState(kind === "pdf");
@@ -80,27 +90,46 @@ export function ImportReaderClient({ documentId, title, kind, unitCount, lastPos
     if (kind !== "pdf") return;
     setLoading(true);
     setError("");
+    if (localBlob) {
+      const objectUrl = URL.createObjectURL(localBlob);
+      setReaderUrl(objectUrl);
+      setLoading(false);
+      return () => {
+        URL.revokeObjectURL(objectUrl);
+      };
+    }
     setReaderUrl(`/api/import/${documentId}/file`);
     setLoading(false);
-  }, [documentId, kind]);
+  }, [documentId, kind, localBlob]);
 
   useEffect(() => {
     if (kind !== "pdf" || pdfPageCount <= 0) return;
+    if (onSaveLocalProgress) {
+      onSaveLocalProgress({ lastPosition: `pdf:${pageNumber}`, unitCount: pdfPageCount });
+      return;
+    }
     void fetch(`/api/import/${documentId}/progress`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ lastPosition: `pdf:${pageNumber}`, unitCount: pdfPageCount }),
     });
-  }, [documentId, kind, pageNumber, pdfPageCount]);
+  }, [documentId, kind, onSaveLocalProgress, pageNumber, pdfPageCount]);
 
   useEffect(() => {
     if (kind !== "epub" || currentChapterPageCount <= 0) return;
+    if (onSaveLocalProgress) {
+      onSaveLocalProgress({
+        lastPosition: `epub:${epubChapterIndex}:${epubPageInChapter}`,
+        unitCount: epubChapters.length || unitCount,
+      });
+      return;
+    }
     void fetch(`/api/import/${documentId}/progress`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ lastPosition: `epub:${epubChapterIndex}:${epubPageInChapter}`, unitCount: epubChapters.length || unitCount }),
     });
-  }, [currentChapterPageCount, documentId, epubChapterIndex, epubChapters.length, epubPageInChapter, kind, unitCount]);
+  }, [currentChapterPageCount, documentId, epubChapterIndex, epubChapters.length, epubPageInChapter, kind, onSaveLocalProgress, unitCount]);
 
   const canGoPrevious = kind === "pdf" ? pageNumber > 1 : epubChapterIndex > 0 || epubPageInChapter > 0;
   const canGoNext = kind === "pdf" ? pdfPageCount > 0 && pageNumber < pdfPageCount : epubPageInChapter < currentChapterPageCount - 1 || epubChapterIndex < epubChapters.length - 1;
@@ -180,7 +209,7 @@ export function ImportReaderClient({ documentId, title, kind, unitCount, lastPos
         {loading ? <div className="flex h-[100dvh] w-full items-center justify-center text-sm font-medium text-zinc-500"><Loader2 className="mr-2 h-4 w-4 animate-spin text-brand-500" aria-hidden />正在准备阅读器</div> : error ? <div className="mx-4 mt-[18vh] rounded-3xl bg-red-50 px-6 py-8 text-center text-sm font-medium text-red-600">{error}</div> : kind === "pdf" ? (
           <PdfReader documentId={documentId} pageNumber={pageNumber} readerUrl={readerUrl} setPageCount={setPdfPageCount} setPageNumber={setPageNumber} settings={settings} showReaderChrome={showReaderChrome} />
         ) : (
-          <EpubReader documentId={documentId} title={title} chapterIndex={epubChapterIndex} pageInChapter={epubPageInChapter} setChapterCount={(count) => setCurrentChapterPageCount(count)} setChapterIndex={setEpubChapterIndex} setChapterList={setEpubChapters} setPageInChapter={setEpubPageInChapter} settings={settings} showReaderChrome={showReaderChrome} />
+          <EpubReader documentId={documentId} localBlob={localBlob} title={title} chapterIndex={epubChapterIndex} pageInChapter={epubPageInChapter} setChapterCount={(count) => setCurrentChapterPageCount(count)} setChapterIndex={setEpubChapterIndex} setChapterList={setEpubChapters} setPageInChapter={setEpubPageInChapter} settings={settings} showReaderChrome={showReaderChrome} />
         )}
       </div>
 

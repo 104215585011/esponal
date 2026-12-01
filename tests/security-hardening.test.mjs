@@ -123,3 +123,54 @@ test("SECURITY routes: AI, translation, TTS, audio proxy, and register routes en
     assert.match(src, /checkUserImportStorageQuota/);
   }
 });
+
+test("IMPORT folder-filter: accepts only single-level folder files and skips nested sub-folders", async () => {
+  const { filterSingleLevelFolderFiles } = await import("../src/lib/import/folder-filter.ts");
+
+  const result = filterSingleLevelFolderFiles([
+    { name: "01.mp3", type: "audio/mpeg", webkitRelativePath: "Aula A1/01.mp3" },
+    { name: "课本.pdf", type: "application/pdf", webkitRelativePath: "Aula A1/课本.pdf" },
+    { name: "小说.epub", type: "application/epub+zip", webkitRelativePath: "Aula A1/小说.epub" },
+    { name: "nested.mp3", type: "audio/mpeg", webkitRelativePath: "Aula A1/Unidad 2/nested.mp3" },
+    { name: "deep.pdf", type: "application/pdf", webkitRelativePath: "Aula A1/a/b/deep.pdf" },
+    { name: "readme.txt", type: "text/plain", webkitRelativePath: "Aula A1/readme.txt" },
+  ]);
+
+  assert.equal(result.folderName, "Aula A1");
+  assert.equal(result.accepted.length, 3);
+  assert.deepEqual(
+    result.accepted.map((item) => [item.file.name, item.kind]),
+    [
+      ["01.mp3", "audio"],
+      ["课本.pdf", "pdf"],
+      ["小说.epub", "epub"],
+    ]
+  );
+  assert.equal(result.skippedNested, 2);
+  assert.equal(result.skippedUnsupported, 1);
+});
+
+test("IMPORT storage quota tiers and local-first bookshelf / temp ASR wiring", async () => {
+  const quotaSrc = await read("src/lib/import/quota.ts");
+  assert.match(quotaSrc, /IMPORT_QUOTA_FREE_MB",\s*300/);
+  assert.match(quotaSrc, /IMPORT_QUOTA_FREE_FILES",\s*200/);
+  assert.match(quotaSrc, /IMPORT_QUOTA_PREMIUM_MB",\s*2048/);
+  assert.match(quotaSrc, /IMPORT_QUOTA_PREMIUM_FILES",\s*1000/);
+  assert.match(quotaSrc, /IMPORT_QUOTA_ULTRA_MB",\s*5120/);
+  assert.match(quotaSrc, /maxFiles:\s*null/);
+
+  const tempAsrSrc = await read("src/app/api/import/local-subtitles/route.ts");
+  assert.match(tempAsrSrc, /tmp-asr\/\$\{userId\}\//);
+  assert.match(tempAsrSrc, /presignDelete/);
+  assert.match(tempAsrSrc, /calculateAudioSubtitleCostMinor/);
+  assert.match(tempAsrSrc, /acquireUserAiLock/);
+
+  const shelfSrc = await read("src/app/import/library/UnifiedFolderBookshelf.tsx");
+  assert.match(shelfSrc, /加入云端/);
+  assert.match(shelfSrc, /移出云端/);
+  assert.match(shelfSrc, /filterSingleLevelFolderFiles/);
+
+  const adminDataSrc = await read("src/lib/admin-data.ts");
+  assert.match(adminDataSrc, /storageUsedBytes/);
+  assert.match(adminDataSrc, /storageTotals/);
+});

@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 23:33
+// Timestamp: 2026-12-01 20:54
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -24,7 +24,7 @@ import {
   X
 } from "lucide-react";
 import { LookupCard } from "@/app/watch/LookupCard";
-import type { AudioTranscriptCue } from "@/lib/import/audio-subtitles";
+import { parseSubtitleText, type AudioTranscriptCue } from "@/lib/import/audio-parser";
 
 type SiblingTrack = {
   id: string;
@@ -46,6 +46,18 @@ type AudioIntensivePlayerProps = {
   lastPosition: string;
   initialTranscript: AudioTranscriptCue[];
   siblings: SiblingTrack[];
+  customAudioSrc?: string;
+  siblingHrefPrefix?: string;
+  onSaveLocalProgress?: (sec: number, dur?: number) => void;
+  onSaveLocalTranscript?: (cues: AudioTranscriptCue[], durationSec?: number) => void;
+  onGenerateLocalAiSubtitles?: (
+    force: boolean
+  ) => Promise<{
+    cues?: AudioTranscriptCue[];
+    durationSec?: number;
+    chargedCredits?: number;
+    error?: string;
+  }>;
 };
 
 const PLAYBACK_RATES = [0.75, 0.85, 1.0, 1.25] as const;
@@ -102,7 +114,12 @@ export function AudioIntensivePlayer({
   durationSec: initialDurationSec,
   lastPosition,
   initialTranscript,
-  siblings
+  siblings,
+  customAudioSrc,
+  siblingHrefPrefix = "/import/",
+  onSaveLocalProgress,
+  onSaveLocalTranscript,
+  onGenerateLocalAiSubtitles
 }: AudioIntensivePlayerProps) {
   const router = useRouter();
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -169,6 +186,10 @@ export function AudioIntensivePlayer({
       const rounded = Math.max(0, Math.floor(sec));
       if (Math.abs(rounded - lastSavedSecRef.current) < 4 && !dur) return;
       lastSavedSecRef.current = rounded;
+      if (onSaveLocalProgress) {
+        onSaveLocalProgress(rounded, dur);
+        return;
+      }
       void fetch(`/api/import/${documentId}/progress`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -178,7 +199,7 @@ export function AudioIntensivePlayer({
         })
       });
     },
-    [documentId]
+    [documentId, onSaveLocalProgress]
   );
 
   // Fetch vocab highlights for words appearing in transcript
@@ -346,6 +367,22 @@ export function AudioIntensivePlayer({
       let totalCharged = 0;
 
       try {
+        if (onGenerateLocalAiSubtitles) {
+          setGenProgressText("正在上传临时音频并进行高精度语音识别（不占云端空间）…");
+          const localRes = await onGenerateLocalAiSubtitles(force);
+          if (localRes.error) {
+            setGenError(localRes.error);
+          } else if (Array.isArray(localRes.cues) && localRes.cues.length > 0) {
+            setCues(localRes.cues);
+            if (typeof localRes.chargedCredits === "number" && localRes.chargedCredits > 0) {
+              totalCharged += localRes.chargedCredits;
+            }
+          } else {
+            setGenError("未识别出有效语音，请重试或手动导入字幕。");
+          }
+          return;
+        }
+
         while (!abortGenRef.current) {
           setGenProgressText(
             startSec === 0
@@ -405,7 +442,7 @@ export function AudioIntensivePlayer({
         }
       }
     },
-    [documentId, duration, generating, router]
+    [documentId, duration, generating, onGenerateLocalAiSubtitles, router]
   );
 
   const handleImportSubtitles = async () => {
@@ -416,6 +453,18 @@ export function AudioIntensivePlayer({
     setSavingImport(true);
     setImportError("");
     try {
+      if (onSaveLocalTranscript) {
+        const parsed = parseSubtitleText(importText, duration > 0 ? Math.round(duration) : undefined);
+        if (parsed.length === 0) {
+          setImportError("未解析出有效字幕，请检查格式。");
+          return;
+        }
+        setCues(parsed);
+        onSaveLocalTranscript(parsed, duration > 0 ? Math.round(duration) : undefined);
+        setImportOpen(false);
+        setImportText("");
+        return;
+      }
       const res = await fetch(`/api/import/${documentId}/subtitles`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -453,6 +502,10 @@ export function AudioIntensivePlayer({
     );
     setCues(nextCues);
     setEditingCueIndex(null);
+    if (onSaveLocalTranscript) {
+      onSaveLocalTranscript(nextCues, duration > 0 ? Math.round(duration) : undefined);
+      return;
+    }
     await fetch(`/api/import/${documentId}/subtitles`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -493,7 +546,7 @@ export function AudioIntensivePlayer({
             {prevTrack ? (
               <Link
                 className="hidden h-9 items-center gap-1 rounded-full border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 transition hover:border-brand-300 sm:inline-flex"
-                href={`/import/${prevTrack.id}`}
+                href={`${siblingHrefPrefix}${prevTrack.id}`}
                 title={prevTrack.title}
               >
                 <ChevronLeft className="h-3.5 w-3.5" aria-hidden />
@@ -503,7 +556,7 @@ export function AudioIntensivePlayer({
             {nextTrack ? (
               <Link
                 className="hidden h-9 items-center gap-1 rounded-full border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 transition hover:border-brand-300 sm:inline-flex"
-                href={`/import/${nextTrack.id}`}
+                href={`${siblingHrefPrefix}${nextTrack.id}`}
                 title={nextTrack.title}
               >
                 下一曲
@@ -528,7 +581,7 @@ export function AudioIntensivePlayer({
           <audio
             ref={audioRef}
             preload="metadata"
-            src={`/api/import/${documentId}/file`}
+            src={customAudioSrc || `/api/import/${documentId}/file`}
             onLoadedMetadata={(event) => {
               const audio = event.currentTarget;
               const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;

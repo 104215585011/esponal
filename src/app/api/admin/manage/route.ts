@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 20:38
 import { NextResponse } from "next/server";
 import { getAdminAccess } from "@/lib/admin";
 import { changeAdminUser, readAdminUsage, readAdminUsers, saveAdminQuota } from "@/lib/admin-data";
@@ -17,7 +17,7 @@ export async function GET(request: Request) {
   const query = new URL(request.url).searchParams;
   switch (query.get("view")) {
     case "users":
-      return respond({ users: await readAdminUsers(query.get("q")?.trim().slice(0, 150) ?? "") });
+      return respond(await readAdminUsers(query.get("q")?.trim().slice(0, 150) ?? ""));
     case "audit":
       return respond({ actions: await prisma.adminAction.findMany({ orderBy: { createdAt: "desc" }, take: 50 }) });
     case "usage":

@@ -8,6 +8,8 @@ export type UploadImportedDocumentOptions = {
   folder?: string;
   durationSec?: number;
   language?: string;
+  lastPosition?: string;
+  transcript?: unknown[];
   onProgress?: (progress: number) => void;
   onStage?: (stage: string) => void;
   preferProxy?: boolean;
@@ -409,6 +411,8 @@ export async function uploadImportedDocument({
   folder,
   durationSec,
   language,
+  lastPosition,
+  transcript,
   onProgress,
   onStage,
   preferProxy,
@@ -560,10 +564,13 @@ export async function uploadImportedDocument({
         kind,
         ossKey: presignPayload.ossKey,
         sizeBytes: file.size,
+        unitCount: Array.isArray(transcript) && transcript.length > 0 ? transcript.length : 0,
         folder: folder?.trim() || undefined,
         mimeType: presignPayload.contentType || contentType,
         durationSec: resolvedDurationSec,
         language,
+        ...(lastPosition ? { lastPosition } : {}),
+        ...(Array.isArray(transcript) && transcript.length > 0 ? { transcript } : {}),
       }),
     },
     DOCUMENT_TIMEOUT_MS,
