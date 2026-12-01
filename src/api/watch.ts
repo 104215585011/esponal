@@ -140,6 +140,28 @@ async function ingestSubtitlesToServer(
 }
 
 export async function fetchSubtitles(videoId: string, lang: LearningLanguage = "es") {
+  // 1. 先极速查询服务端缓存（~350ms，不触发 Supadata / 中转、不扣配额）
+  try {
+    const cachedRes = await apiFetch<{ cues?: Cue[] }>(
+      `/api/subtitle?v=${encodeURIComponent(videoId)}&lang=${encodeURIComponent(lang)}&cacheOnly=1`
+    );
+    if (Array.isArray(cachedRes.cues) && cachedRes.cues.length > 0) {
+      return cachedRes.cues;
+    }
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 401 || err.status === 402)) {
+      throw err;
+    }
+  }
+
+  // 2. 缓存未命中：优先用手机本地网络直连 YouTube InnerTube（约 0.8–1.5s），拿到即刻展示并后台回传服务端缓存
+  const direct = await fetchYouTubeSubtitlesDirect(videoId, lang);
+  if (direct.cues.length > 0) {
+    void ingestSubtitlesToServer(videoId, lang, direct.cues);
+    return direct.cues;
+  }
+
+  // 3. 手机本地直连未取到（如无外网或当前手机节点被风控）时，再回退服务端完整链路（Supadata 等）
   let serverHintReason: string | undefined;
   let serverError: unknown = null;
 
@@ -153,18 +175,10 @@ export async function fetchSubtitles(videoId: string, lang: LearningLanguage = "
     }
     serverHintReason = res.hint?.reason;
   } catch (err) {
-    // 登录态失效或积分不足直接透传，不绕过服务端校验
     if (err instanceof ApiError && (err.status === 401 || err.status === 402)) {
       throw err;
     }
     serverError = err;
-  }
-
-  // 服务端未命中缓存或机房 IP 被 YouTube 屏蔽时，直接在手机端通过 YouTube InnerTube 拉取
-  const direct = await fetchYouTubeSubtitlesDirect(videoId, lang);
-  if (direct.cues.length > 0) {
-    void ingestSubtitlesToServer(videoId, lang, direct.cues);
-    return direct.cues;
   }
 
   if (serverError) {

@@ -409,23 +409,52 @@ export default function WatchPlayerScreen() {
     if (!bilingual || activeIndex < 0 || cues.length === 0) return;
 
     let cancelled = false;
-    const start = Math.max(0, activeIndex - 2);
-    const end = Math.min(cues.length - 1, activeIndex + 2);
+    // 优先翻译当前句，其次并行预翻译后面 5 句（切句 0ms 秒出中文），最后补上一句
+    const candidateIndices: number[] = [];
+    if (activeIndex >= 0 && activeIndex < cues.length) {
+      candidateIndices.push(activeIndex);
+    }
+    for (let offset = 1; offset <= 5; offset += 1) {
+      if (activeIndex + offset < cues.length) {
+        candidateIndices.push(activeIndex + offset);
+      }
+    }
+    if (activeIndex - 1 >= 0) {
+      candidateIndices.push(activeIndex - 1);
+    }
 
-    const run = async () => {
-      for (let i = start; i <= end; i += 1) {
-        if (cancelled) return;
+    const pendingIndices: number[] = [];
+    let cacheHitUpdated = false;
+    const nextMap = { ...translationsRef.current };
 
+    for (const i of candidateIndices) {
+      const text = cues[i]?.text?.trim();
+      if (!text) continue;
+      if (nextMap[i] || translatingRef.current.has(i)) continue;
+
+      const cached = translationCacheRef.current.get(text);
+      if (cached) {
+        nextMap[i] = cached;
+        cacheHitUpdated = true;
+      } else {
+        pendingIndices.push(i);
+      }
+    }
+
+    if (cacheHitUpdated) {
+      translationsRef.current = nextMap;
+      setTranslations(nextMap);
+    }
+
+    if (pendingIndices.length === 0) return;
+
+    let cursor = 0;
+    const worker = async () => {
+      while (!cancelled && cursor < pendingIndices.length) {
+        const i = pendingIndices[cursor];
+        cursor += 1;
         const text = cues[i]?.text?.trim();
-        if (!text) continue;
-        if (translationsRef.current[i] || translatingRef.current.has(i)) continue;
-
-        const cached = translationCacheRef.current.get(text);
-        if (cached) {
-          translationsRef.current = { ...translationsRef.current, [i]: cached };
-          setTranslations(translationsRef.current);
-          continue;
-        }
+        if (!text || translationsRef.current[i] || translatingRef.current.has(i)) continue;
 
         translatingRef.current.add(i);
         const result = await translateText(text, materialLang);
@@ -439,7 +468,9 @@ export default function WatchPlayerScreen() {
       }
     };
 
-    void run();
+    void Promise.all(
+      Array.from({ length: Math.min(3, pendingIndices.length) }, () => worker())
+    );
 
     return () => {
       cancelled = true;
