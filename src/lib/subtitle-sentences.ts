@@ -433,15 +433,6 @@ async function callAiSentenceSplitter(chunkText: string, lang: string): Promise<
     });
   }
 
-  if (isConfiguredSecret(process.env.DASHSCOPE_API_KEY)) {
-    providers.push({
-      provider: "dashscope",
-      baseUrl: "https://dashscope.aliyuncs.com/compatible-mode",
-      apiKey: process.env.DASHSCOPE_API_KEY!.trim(),
-      model: process.env.DASHSCOPE_MODEL ?? "glm-5"
-    });
-  }
-
   if (providers.length === 0) return null;
 
   const langName = LANG_NAME[lang.toLowerCase().split(/[-_]/)[0]] ?? "Spanish";

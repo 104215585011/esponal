@@ -80,10 +80,12 @@ test("fetchYouTubeInnerTubeSubtitles delegates to configured YOUTUBE_SUBTITLE_RE
 
   await new Promise((resolve) => mockRelay.listen(0, "127.0.0.1", resolve));
   const addr = mockRelay.address();
+  const prevEnabled = process.env.YOUTUBE_SUBTITLE_RELAY_ENABLED;
   const prevUrl = process.env.YOUTUBE_SUBTITLE_RELAY_URL;
   const prevToken = process.env.YOUTUBE_SUBTITLE_RELAY_TOKEN;
 
   try {
+    process.env.YOUTUBE_SUBTITLE_RELAY_ENABLED = "1";
     process.env.YOUTUBE_SUBTITLE_RELAY_URL = `http://127.0.0.1:${addr.port}`;
     process.env.YOUTUBE_SUBTITLE_RELAY_TOKEN = "test-secret-token";
     const cues = await fetchYouTubeInnerTubeSubtitles("5oTmkLZcFxE", "es");
@@ -92,6 +94,8 @@ test("fetchYouTubeInnerTubeSubtitles delegates to configured YOUTUBE_SUBTITLE_RE
     assert.equal(receivedAuth, "Bearer test-secret-token");
     assert.match(receivedQuery, /^\/subtitle\?v=5oTmkLZcFxE&lang=es$/);
   } finally {
+    if (prevEnabled === undefined) delete process.env.YOUTUBE_SUBTITLE_RELAY_ENABLED;
+    else process.env.YOUTUBE_SUBTITLE_RELAY_ENABLED = prevEnabled;
     if (prevUrl === undefined) delete process.env.YOUTUBE_SUBTITLE_RELAY_URL;
     else process.env.YOUTUBE_SUBTITLE_RELAY_URL = prevUrl;
     if (prevToken === undefined) delete process.env.YOUTUBE_SUBTITLE_RELAY_TOKEN;

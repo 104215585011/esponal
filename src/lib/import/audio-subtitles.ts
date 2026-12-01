@@ -43,20 +43,12 @@ async function translateBatchWithLlm(
   if (texts.length === 0) return [];
 
   const deepseekKey = process.env.DEEPSEEK_API_KEY?.trim();
-  const dashscopeKey = process.env.DASHSCOPE_API_KEY?.trim();
+  if (!isConfiguredSecret(deepseekKey) || !deepseekKey) return null;
 
-  const useDeepSeek = isConfiguredSecret(deepseekKey) && Boolean(deepseekKey);
-  const useDashScope = !useDeepSeek && isConfiguredSecret(dashscopeKey) && Boolean(dashscopeKey);
-  if (!useDeepSeek && !useDashScope) return null;
-
-  const provider = useDeepSeek ? "deepseek" : "dashscope";
-  const apiKey = useDeepSeek ? deepseekKey! : dashscopeKey!;
-  const url = useDeepSeek
-    ? `${(process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com").replace(/\/+$/, "")}/v1/chat/completions`
-    : DASHSCOPE_COMPAT_URL;
-  const model = useDeepSeek
-    ? process.env.DEEPSEEK_MODEL?.trim() || "deepseek-chat"
-    : process.env.DASHSCOPE_MODEL?.trim() || "qwen-plus";
+  const provider = "deepseek";
+  const apiKey = deepseekKey;
+  const url = `${(process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com").replace(/\/+$/, "")}/v1/chat/completions`;
+  const model = process.env.DEEPSEEK_MODEL?.trim() || "deepseek-chat";
 
   const sourceName = langDisplayNameFor(language);
   const indexed = texts.map((text, i) => ({ i, text }));

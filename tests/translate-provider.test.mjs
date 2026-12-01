@@ -24,7 +24,7 @@ test("translate providers reject source-echo and require real Chinese output", a
   assert.match(lib, /containsChinese/);
   assert.match(lib, /continue/);
   assert.match(lib, /translateWithDeepSeek/);
-  assert.match(lib, /translateWithDashScope/);
+  assert.doesNotMatch(lib, /translateWithDashScope/);
 });
 
 test("env example documents the new translation providers", async () => {

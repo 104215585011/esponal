@@ -124,12 +124,14 @@ function sanitizeRelayCues(raw: unknown): YouTubeSubtitleCue[] {
 
 /**
  * 可选自建中转（如家里电脑 + Cloudflare Tunnel）拉取 YouTube InnerTube 字幕。
- * 只要配置了 YOUTUBE_SUBTITLE_RELAY_URL 就优先走中转；电脑关机或超时时静默回退。
+ * 仅在显式设置 YOUTUBE_SUBTITLE_RELAY_ENABLED="1" 且配置 YOUTUBE_SUBTITLE_RELAY_URL 时启用，
+ * 避免电脑节点被风控或关机时白白拖慢线上首屏。
  */
 async function fetchYouTubeSubtitlesViaRelay(
   videoId: string,
   lang: string
 ): Promise<YouTubeSubtitleCue[]> {
+  if (process.env.YOUTUBE_SUBTITLE_RELAY_ENABLED !== "1") return [];
   const relayBase = process.env.YOUTUBE_SUBTITLE_RELAY_URL?.trim();
   if (!relayBase) return [];
 
@@ -148,7 +150,7 @@ async function fetchYouTubeSubtitlesViaRelay(
       method: "GET",
       headers,
       cache: "no-store",
-      signal: AbortSignal.timeout(12000)
+      signal: AbortSignal.timeout(4500)
     });
 
     if (!res.ok) {

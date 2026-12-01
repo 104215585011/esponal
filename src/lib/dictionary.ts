@@ -230,8 +230,6 @@ async function fetchAIEntry(
   language: LearningLanguage = "es",
   context?: string
 ): Promise<DictionaryEntry | null> {
-  const dashKey = process.env.DASHSCOPE_API_KEY?.trim();
-  const dashModel = process.env.DASHSCOPE_MODEL?.trim() || "glm-5";
   const deepSeekKey = process.env.DEEPSEEK_API_KEY?.trim();
   const deepSeekBase = (process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com").replace(/\/+$/, "");
   const deepSeekModel = process.env.DEEPSEEK_MODEL?.trim() || "deepseek-chat";
@@ -243,14 +241,6 @@ async function fetchAIEntry(
       url: `${deepSeekBase}/v1/chat/completions`,
       apiKey: deepSeekKey,
       model: deepSeekModel
-    });
-  }
-  if (dashKey) {
-    providers.push({
-      name: "dashscope",
-      url: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-      apiKey: dashKey,
-      model: dashModel
     });
   }
   if (providers.length === 0) return null;

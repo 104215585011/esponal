@@ -1,13 +1,10 @@
-// Timestamp: 2026-11-18 10:58
+// Timestamp: 2026-12-01 09:26
 import { meteredFetch } from "./api-usage.ts";
-// Spanish → Chinese translation providers.
+// Spanish/multilingual → Chinese translation via DeepSeek.
 //
-// The original Tencent TMT integration depended on a monthly free resource
-// pack that expires at month end, after which every call silently degraded to
-// echoing the source text. These providers use the OpenAI-compatible chat
-// endpoints we already depend on elsewhere (DeepSeek for /api/dissect and
-// DashScope/glm for the dictionary), so translation keeps working without any
-// extra paid quota.
+// The original Tencent TMT and DashScope text LLM (glm-5) free quotas
+// exhausted; DeepSeek handles all sentence translations directly with low
+// latency and built-in timeout protection.
 
 type TranslateResult = {
   translation: string;
@@ -74,7 +71,8 @@ async function translateWithOpenAICompatible(
           content: JSON.stringify({ text })
         }
       ]
-    })
+    }),
+    signal: AbortSignal.timeout(10_000)
   }, true);
 
   if (!response.ok) {
@@ -115,29 +113,11 @@ async function translateWithDeepSeek(text: string, sourceLang = "es"): Promise<T
   return translateWithOpenAICompatible("deepseek", baseUrl, apiKey, model, text, sourceLang);
 }
 
-async function translateWithDashScope(text: string, sourceLang = "es"): Promise<TranslateResult> {
-  const apiKey = process.env.DASHSCOPE_API_KEY ?? "";
-  const model = process.env.DASHSCOPE_MODEL ?? "glm-5";
-
-  if (!isConfiguredSecret(apiKey)) {
-    throw new Error("DashScope not configured");
-  }
-
-  return translateWithOpenAICompatible(
-    "dashscope",
-    "https://dashscope.aliyuncs.com/compatible-mode",
-    apiKey,
-    model,
-    text,
-    sourceLang
-  );
-}
-
 export async function translateTextToZh(
   text: string,
   sourceLang = "es"
 ): Promise<TranslateResult | null> {
-  const providers = [translateWithDeepSeek, translateWithDashScope];
+  const providers = [translateWithDeepSeek];
 
   for (const provider of providers) {
     try {

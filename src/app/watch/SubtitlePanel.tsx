@@ -364,6 +364,48 @@ export function SubtitlePanel({
     };
   }, [spanishLine]);
 
+  // Lookahead prefetch: silently pre-translate the next 4 upcoming sentences so switching lines is 0ms
+  useEffect(() => {
+    if (!activeCue || subtitleCues.length === 0) return;
+    const activeIdx = subtitleCues.findIndex(
+      (cue) => cue.start === activeCue.start && cue.text === activeCue.text
+    );
+    if (activeIdx < 0) return;
+
+    let cancelled = false;
+    const upcoming = subtitleCues
+      .slice(activeIdx + 1, activeIdx + 5)
+      .map((cue) => cue.text.trim())
+      .filter((text) => text.length > 0 && !translationCacheRef.current.has(text));
+
+    if (upcoming.length === 0) return;
+
+    void Promise.all(
+      upcoming.slice(0, 4).map(async (text) => {
+        if (cancelled || translationCacheRef.current.has(text)) return;
+        try {
+          const response = await fetch("/api/translate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text })
+          });
+          if (!response.ok) return;
+          const payload = (await response.json()) as { translation?: string };
+          const translated = payload.translation?.trim();
+          if (translated) {
+            translationCacheRef.current.set(text, translated);
+          }
+        } catch {
+          // ignore background prefetch failure
+        }
+      })
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCue, subtitleCues]);
+
   // Fetch vocabulary highlights
   const subtitleTokens = useMemo(() => splitSubtitleTokens(spanishLine), [spanishLine]);
 

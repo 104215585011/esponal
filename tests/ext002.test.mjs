@@ -29,18 +29,16 @@ test("EXT-002 translate API route validates input, translates via DeepSeek/DashS
   assert.doesNotMatch(route, /status:\s*500/);
 });
 
-test("EXT-002 translate providers chain DeepSeek then DashScope", async () => {
+test("EXT-002 translate providers use DeepSeek cleanly without exhausted DashScope text LLM", async () => {
   const libPath = "src/lib/translate.ts";
   assert.ok(existsSync(libPath), `${libPath} should exist`);
 
   const lib = await readText(libPath);
 
   assert.match(lib, /translateWithDeepSeek/);
-  assert.match(lib, /translateWithDashScope/);
+  assert.doesNotMatch(lib, /translateWithDashScope/);
   assert.match(lib, /DEEPSEEK_API_KEY/);
-  assert.match(lib, /DASHSCOPE_API_KEY/);
   assert.match(lib, /deepseek-chat/);
-  assert.match(lib, /glm-5/);
   assert.match(lib, /containsChinese/);
   assert.match(lib, /export\s+async\s+function\s+translateEsToZh/);
 });

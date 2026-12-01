@@ -587,6 +587,7 @@ export async function GET(request: Request) {
   const lang = searchParams.get("lang")?.trim() || "es";
   const forceWhisper = searchParams.get("forceWhisper") === "1";
   const rawOnly = searchParams.get("raw") === "1";
+  const cacheOnly = searchParams.get("cacheOnly") === "1";
 
   if (!videoId) {
     return NextResponse.json({ cues: [] satisfies SubtitleCue[] }, { status: 200 });
@@ -622,6 +623,19 @@ export async function GET(request: Request) {
     }
   } catch {
     // Redis unavailable, fall through to Apify
+  }
+
+  if (cacheOnly) {
+    return NextResponse.json(
+      { cues: [] satisfies SubtitleCue[], source: "none" as const },
+      {
+        headers: {
+          "Cache-Control": "no-store",
+          "X-Subtitle-Source": "none",
+          "X-Subtitle-Cache": "miss"
+        }
+      }
+    );
   }
 
   try {
