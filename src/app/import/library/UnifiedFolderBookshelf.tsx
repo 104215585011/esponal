@@ -1,12 +1,13 @@
-// Timestamp: 2026-12-01 20:48
+// Timestamp: 2026-12-02 08:42
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   BookOpen,
+  Check,
+  CheckSquare,
   Cloud,
   CloudOff,
   CloudUpload,
@@ -16,10 +17,10 @@ import {
   HardDrive,
   Headphones,
   Loader2,
-  Play,
   Search,
   Trash2,
-  Upload
+  Upload,
+  X
 } from "lucide-react";
 import { filterSingleLevelFolderFiles } from "@/lib/import/folder-filter";
 import {
@@ -65,6 +66,7 @@ type FolderGroup = {
 };
 
 const ROOT_FOLDER_KEY = "__root__";
+const LONG_PRESS_MS = 420;
 
 function formatSize(bytes: number): string {
   if (bytes >= 1024 * 1024 * 1024) {
@@ -103,6 +105,10 @@ function itemId(entry: UnifiedItem): string {
   return entry.source === "cloud" ? `cloud:${entry.doc.id}` : `local:${entry.item.id}`;
 }
 
+function itemHref(entry: UnifiedItem): string {
+  return entry.source === "cloud" ? `/import/${entry.doc.id}` : `/import/local/${entry.item.id}`;
+}
+
 export function UnifiedFolderBookshelf({
   userId,
   initialCloudDocuments,
@@ -115,6 +121,8 @@ export function UnifiedFolderBookshelf({
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressFiredRef = useRef(false);
 
   const [cloudDocs, setCloudDocs] = useState<CloudShelfDocument[]>(initialCloudDocuments);
   const [localItems, setLocalItems] = useState<LocalImportItem[]>([]);
@@ -122,7 +130,10 @@ export function UnifiedFolderBookshelf({
   const [quota, setQuota] = useState<StorageQuotaSummary>(initialQuota);
   const [activeFolderKey, setActiveFolderKey] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchStatusLabel, setBatchStatusLabel] = useState("");
   const [importing, setImporting] = useState(false);
   const [notice, setNotice] = useState<{ tone: "neutral" | "error"; text: string } | null>(null);
 
@@ -200,6 +211,65 @@ export function UnifiedFolderBookshelf({
     void reloadLocal();
   }, [reloadLocal]);
 
+  const exitSelectMode = useCallback(() => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  }, []);
+
+  const toggleSelected = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const enterSelectWith = useCallback((id: string) => {
+    setSelectMode(true);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
+
+  const startLongPress = useCallback(
+    (id: string) => {
+      if (selectMode) return;
+      clearLongPress();
+      longPressFiredRef.current = false;
+      longPressTimerRef.current = setTimeout(() => {
+        longPressFiredRef.current = true;
+        enterSelectWith(id);
+      }, LONG_PRESS_MS);
+    },
+    [clearLongPress, enterSelectWith, selectMode]
+  );
+
+  const handleEntryClick = useCallback(
+    (entry: UnifiedItem) => {
+      const id = itemId(entry);
+      if (longPressFiredRef.current) {
+        longPressFiredRef.current = false;
+        return;
+      }
+      if (selectMode) {
+        toggleSelected(id);
+        return;
+      }
+      router.push(itemHref(entry));
+    },
+    [router, selectMode, toggleSelected]
+  );
+
   const localTotalBytes = useMemo(
     () => localItems.reduce((sum, item) => sum + item.sizeBytes, 0),
     [localItems]
@@ -250,6 +320,55 @@ export function UnifiedFolderBookshelf({
     () => folderGroups.find((g) => g.key === activeFolderKey) ?? null,
     [folderGroups, activeFolderKey]
   );
+
+  const filteredActiveItems = useMemo(() => {
+    if (!activeGroup) return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return activeGroup.items;
+    return activeGroup.items.filter((entry) => itemTitle(entry).toLowerCase().includes(q));
+  }, [activeGroup, searchQuery]);
+
+  const activeDocs = useMemo(
+    () => filteredActiveItems.filter((e) => itemKind(e) !== "audio"),
+    [filteredActiveItems]
+  );
+  const activeAudios = useMemo(
+    () => filteredActiveItems.filter((e) => itemKind(e) === "audio"),
+    [filteredActiveItems]
+  );
+
+  const selectedEntries = useMemo(() => {
+    if (!activeGroup) return [];
+    return activeGroup.items.filter((entry) => selectedIds.has(itemId(entry)));
+  }, [activeGroup, selectedIds]);
+
+  const selectedLocalEntries = useMemo(
+    () =>
+      selectedEntries.filter(
+        (entry): entry is { source: "local"; item: LocalImportItem } => entry.source === "local"
+      ),
+    [selectedEntries]
+  );
+
+  const selectedCloudEntries = useMemo(
+    () =>
+      selectedEntries.filter(
+        (entry): entry is { source: "cloud"; doc: CloudShelfDocument } => entry.source === "cloud"
+      ),
+    [selectedEntries]
+  );
+
+  const allFilteredSelected =
+    filteredActiveItems.length > 0 &&
+    filteredActiveItems.every((entry) => selectedIds.has(itemId(entry)));
+
+  const handleToggleSelectAll = () => {
+    if (allFilteredSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(filteredActiveItems.map((entry) => itemId(entry))));
+    }
+  };
 
   const handleLocalImport = async (rawFiles: FileList | null, isFolderPick: boolean) => {
     if (!rawFiles || rawFiles.length === 0) return;
@@ -313,140 +432,17 @@ export function UnifiedFolderBookshelf({
     }
   };
 
-  const handleSyncLocalToCloud = async (item: LocalImportItem) => {
-    setBusyId(`local:${item.id}`);
-    setNotice(null);
-    try {
-      const blob = await getLocalImportBlob(userId, item.id);
-      if (!blob) {
-        throw new Error("本机原文件缺失，无法上传云端");
-      }
-      const file = new File([blob], item.filename, { type: item.mimeType });
-      await uploadImportedDocument({
-        file,
-        title: item.title,
-        folder: item.folder ?? undefined,
-        durationSec: item.durationSec ?? undefined,
-        language: item.language,
-        lastPosition: item.lastPosition || undefined,
-        transcript: item.transcript ?? undefined,
-      });
-      await deleteLocalImportItem(userId, item.id);
-      await Promise.all([reloadLocal(), reloadCloud()]);
-      router.refresh();
-      setNotice({ tone: "neutral", text: `「${item.title}」已同步到云端（跨设备可见）` });
-    } catch (err) {
-      setNotice({
-        tone: "error",
-        text: err instanceof Error ? err.message : "上传云端失败，请检查网络或剩余空间",
-      });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleMoveCloudToLocal = async (doc: CloudShelfDocument) => {
-    setBusyId(`cloud:${doc.id}`);
-    setNotice(null);
-    try {
-      const fileRes = await fetch(`/api/import/${doc.id}/file`, { cache: "no-store" });
-      if (!fileRes.ok) {
-        throw new Error(`无法下载云端原件 (${fileRes.status})`);
-      }
-      const blob = await fileRes.blob();
-
-      // Also preserve transcript if audio
-      let transcript: LocalImportItem["transcript"] = null;
-      if (doc.kind === "audio") {
-        const detailRes = await fetch(`/api/import/${doc.id}`, { cache: "no-store" }).catch(() => null);
-        if (detailRes?.ok) {
-          const detail = (await detailRes.json().catch(() => null)) as {
-            document?: { transcript?: LocalImportItem["transcript"] };
-          } | null;
-          if (Array.isArray(detail?.document?.transcript)) {
-            transcript = detail.document.transcript;
-          }
-        }
-      }
-
-      const ext = doc.kind === "pdf" ? ".pdf" : doc.kind === "epub" ? ".epub" : ".mp3";
-      await saveLocalImportFile({
-        userId,
-        file: blob,
-        filename: `${doc.title}${ext}`,
-        title: doc.title,
-        kind: doc.kind,
-        folder: doc.folder,
-        language: doc.language,
-        durationSec: doc.durationSec,
-        unitCount: doc.unitCount,
-        lastPosition: doc.lastPosition,
-        transcript,
-      });
-
-      const delRes = await fetch(`/api/import/${doc.id}`, { method: "DELETE" });
-      if (!delRes.ok) {
-        throw new Error("已保存到本机，但云端删除失败，请手动重试删除");
-      }
-
-      await Promise.all([reloadLocal(), reloadCloud()]);
-      router.refresh();
-      setNotice({
-        tone: "neutral",
-        text: `「${doc.title}」已移出云端并保留在本机，已释放 ${formatSize(doc.sizeBytes)} 云端空间`,
-      });
-    } catch (err) {
-      setNotice({
-        tone: "error",
-        text: err instanceof Error ? err.message : "移出云端失败，请稍后重试",
-      });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleDeleteEntry = async (entry: UnifiedItem) => {
-    const label = itemTitle(entry);
-    const id = itemId(entry);
-    const confirmed = window.confirm(
-      entry.source === "cloud"
-        ? `确定彻底删除云端文件「${label}」吗？删除后将释放云端空间。`
-        : `确定删除本机文件「${label}」吗？`
-    );
-    if (!confirmed) return;
-
-    setBusyId(id);
-    setNotice(null);
-    try {
-      if (entry.source === "local") {
-        await deleteLocalImportItem(userId, entry.item.id);
-        await reloadLocal();
-      } else {
-        const res = await fetch(`/api/import/${entry.doc.id}`, { method: "DELETE" });
-        if (!res.ok) throw new Error("删除云端文件失败");
-        await reloadCloud();
-        router.refresh();
-      }
-      setNotice({ tone: "neutral", text: `已删除「${label}」` });
-    } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "删除失败" });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleSyncFolderToCloud = async (group: FolderGroup) => {
-    const locals = group.items.filter(
-      (entry): entry is { source: "local"; item: LocalImportItem } => entry.source === "local"
-    );
-    if (locals.length === 0) return;
-    setBusyId(`folder:${group.key}`);
+  const handleBatchAddToCloud = async () => {
+    if (selectedLocalEntries.length === 0 || batchBusy) return;
+    setBatchBusy(true);
     setNotice(null);
     let synced = 0;
     try {
-      for (const { item } of locals) {
+      for (let i = 0; i < selectedLocalEntries.length; i += 1) {
+        const { item } = selectedLocalEntries[i];
+        setBatchStatusLabel(`正在加入云端 ${i + 1}/${selectedLocalEntries.length} · ${item.title}`);
         const blob = await getLocalImportBlob(userId, item.id);
-        if (!blob) continue;
+        if (!blob) throw new Error(`「${item.title}」本机原件缺失`);
         const file = new File([blob], item.filename, { type: item.mimeType });
         await uploadImportedDocument({
           file,
@@ -462,15 +458,126 @@ export function UnifiedFolderBookshelf({
       }
       await Promise.all([reloadLocal(), reloadCloud()]);
       router.refresh();
-      setNotice({ tone: "neutral", text: `已将 ${synced} 个文件同步到云端` });
+      exitSelectMode();
+      setNotice({ tone: "neutral", text: `已将 ${synced} 个文件加入云端（跨设备可见）` });
     } catch (err) {
       await Promise.all([reloadLocal(), reloadCloud()]);
       setNotice({
         tone: "error",
-        text: `已同步 ${synced} 个，后续中止：${err instanceof Error ? err.message : "空间不足或网络错误"}`,
+        text:
+          synced > 0
+            ? `已加入云端 ${synced} 个，后续中止：${err instanceof Error ? err.message : "空间不足或网络异常"}`
+            : err instanceof Error
+              ? err.message
+              : "加入云端失败，请检查网络或剩余空间",
       });
     } finally {
-      setBusyId(null);
+      setBatchBusy(false);
+      setBatchStatusLabel("");
+    }
+  };
+
+  const handleBatchMoveToLocal = async () => {
+    if (selectedCloudEntries.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    setNotice(null);
+    let moved = 0;
+    let freedBytes = 0;
+    try {
+      for (let i = 0; i < selectedCloudEntries.length; i += 1) {
+        const { doc } = selectedCloudEntries[i];
+        setBatchStatusLabel(`正在移出云端 ${i + 1}/${selectedCloudEntries.length} · ${doc.title}`);
+        const fileRes = await fetch(`/api/import/${doc.id}/file`, { cache: "no-store" });
+        if (!fileRes.ok) throw new Error(`无法下载「${doc.title}」原件 (${fileRes.status})`);
+        const blob = await fileRes.blob();
+
+        let transcript: LocalImportItem["transcript"] = null;
+        if (doc.kind === "audio") {
+          const detailRes = await fetch(`/api/import/${doc.id}`, { cache: "no-store" }).catch(() => null);
+          if (detailRes?.ok) {
+            const detail = (await detailRes.json().catch(() => null)) as {
+              document?: { transcript?: LocalImportItem["transcript"] };
+            } | null;
+            if (Array.isArray(detail?.document?.transcript)) {
+              transcript = detail.document.transcript;
+            }
+          }
+        }
+
+        const ext = doc.kind === "pdf" ? ".pdf" : doc.kind === "epub" ? ".epub" : ".mp3";
+        await saveLocalImportFile({
+          userId,
+          file: blob,
+          filename: `${doc.title}${ext}`,
+          title: doc.title,
+          kind: doc.kind,
+          folder: doc.folder,
+          language: doc.language,
+          durationSec: doc.durationSec,
+          unitCount: doc.unitCount,
+          lastPosition: doc.lastPosition,
+          transcript,
+        });
+
+        const delRes = await fetch(`/api/import/${doc.id}`, { method: "DELETE" });
+        if (!delRes.ok) throw new Error(`「${doc.title}」已存回本机，但云端删除失败`);
+        moved += 1;
+        freedBytes += doc.sizeBytes;
+      }
+      await Promise.all([reloadLocal(), reloadCloud()]);
+      router.refresh();
+      exitSelectMode();
+      setNotice({
+        tone: "neutral",
+        text: `已将 ${moved} 个文件移出云端并保留在本机，释放 ${formatSize(freedBytes)} 云端空间`,
+      });
+    } catch (err) {
+      await Promise.all([reloadLocal(), reloadCloud()]);
+      setNotice({
+        tone: "error",
+        text: err instanceof Error ? err.message : "移出云端失败，请稍后重试",
+      });
+    } finally {
+      setBatchBusy(false);
+      setBatchStatusLabel("");
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    if (selectedEntries.length === 0 || batchBusy) return;
+    const confirmed = window.confirm(
+      `确定删除选中的 ${selectedEntries.length} 个文件吗？其中云端文件删除后将释放云端空间。`
+    );
+    if (!confirmed) return;
+
+    setBatchBusy(true);
+    setNotice(null);
+    let deleted = 0;
+    try {
+      for (let i = 0; i < selectedEntries.length; i += 1) {
+        const entry = selectedEntries[i];
+        setBatchStatusLabel(`正在删除 ${i + 1}/${selectedEntries.length} · ${itemTitle(entry)}`);
+        if (entry.source === "local") {
+          await deleteLocalImportItem(userId, entry.item.id);
+        } else {
+          const res = await fetch(`/api/import/${entry.doc.id}`, { method: "DELETE" });
+          if (!res.ok) throw new Error(`删除「${entry.doc.title}」失败`);
+        }
+        deleted += 1;
+      }
+      await Promise.all([reloadLocal(), reloadCloud()]);
+      router.refresh();
+      exitSelectMode();
+      setNotice({ tone: "neutral", text: `已删除 ${deleted} 个文件` });
+    } catch (err) {
+      await Promise.all([reloadLocal(), reloadCloud()]);
+      setNotice({
+        tone: "error",
+        text: err instanceof Error ? err.message : "部分文件删除失败，请重试",
+      });
+    } finally {
+      setBatchBusy(false);
+      setBatchStatusLabel("");
     }
   };
 
@@ -479,19 +586,8 @@ export function UnifiedFolderBookshelf({
     return Math.min(100, Math.round((quota.usedBytes / quota.maxBytes) * 100));
   }, [quota]);
 
-  const filteredActiveItems = useMemo(() => {
-    if (!activeGroup) return [];
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return activeGroup.items;
-    return activeGroup.items.filter((entry) => itemTitle(entry).toLowerCase().includes(q));
-  }, [activeGroup, searchQuery]);
-
-  const activeDocs = filteredActiveItems.filter((e) => itemKind(e) !== "audio");
-  const activeAudios = filteredActiveItems.filter((e) => itemKind(e) === "audio");
-
   return (
-    <div className="space-y-6">
-      {/* Hidden pickers for direct file and single-level folder import (local-first) */}
+    <div className="space-y-6 pb-20">
       <input
         ref={fileInputRef}
         type="file"
@@ -524,7 +620,7 @@ export function UnifiedFolderBookshelf({
             <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-zinc-700">
               <Cloud className="h-4 w-4 text-brand-600" aria-hidden />
               <span>云端同步空间（{quota.tierLabel}）</span>
-              <span className="text-zinc-500 font-medium">
+              <span className="font-medium text-zinc-500">
                 {formatSize(quota.usedBytes)} / {quota.unlimited || quota.maxBytes === null ? "不限" : formatSize(quota.maxBytes)}
                 {" · "}
                 {quota.usedFiles}{quota.maxFiles ? ` / ${quota.maxFiles}` : ""} 个云端文件
@@ -550,7 +646,7 @@ export function UnifiedFolderBookshelf({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={importing}
+              disabled={importing || batchBusy}
               onClick={() => fileInputRef.current?.click()}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 text-xs font-semibold text-zinc-800 transition hover:bg-zinc-100 disabled:opacity-50"
             >
@@ -559,7 +655,7 @@ export function UnifiedFolderBookshelf({
             </button>
             <button
               type="button"
-              disabled={importing}
+              disabled={importing || batchBusy}
               onClick={() => folderInputRef.current?.click()}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 text-xs font-semibold text-white transition hover:bg-brand-700 disabled:opacity-50"
             >
@@ -591,6 +687,7 @@ export function UnifiedFolderBookshelf({
               <button
                 type="button"
                 onClick={() => {
+                  exitSelectMode();
                   setActiveFolderKey(null);
                   setSearchQuery("");
                 }}
@@ -609,33 +706,58 @@ export function UnifiedFolderBookshelf({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" aria-hidden />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="筛选文件名…"
-                  className="h-9 rounded-lg border border-zinc-200 bg-zinc-50 pl-8 pr-3 text-xs text-zinc-800 outline-none focus:border-brand-500"
-                />
-              </div>
-              {activeGroup.localCount > 0 ? (
-                <button
-                  type="button"
-                  disabled={busyId !== null}
-                  onClick={() => void handleSyncFolderToCloud(activeGroup)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-brand-600 px-3 text-xs font-semibold text-white hover:bg-brand-700 disabled:opacity-50"
-                >
-                  {busyId === `folder:${activeGroup.key}` ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                  ) : (
-                    <CloudUpload className="h-3.5 w-3.5" aria-hidden />
-                  )}
-                  本机 {activeGroup.localCount} 项加入云端
-                </button>
-              ) : null}
+              {!selectMode ? (
+                <>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" aria-hidden />
+                    <input
+                      type="search"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="筛选文件名…"
+                      className="h-9 rounded-lg border border-zinc-200 bg-zinc-50 pl-8 pr-3 text-xs text-zinc-800 outline-none focus:border-brand-500"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectMode(true)}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-100"
+                  >
+                    <CheckSquare className="h-3.5 w-3.5 text-brand-600" aria-hidden />
+                    多选
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="text-xs font-semibold text-brand-700">
+                    已选 {selectedEntries.length} 项
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleToggleSelectAll}
+                    className="inline-flex h-9 items-center rounded-lg border border-zinc-200 bg-zinc-50 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-100"
+                  >
+                    {allFilteredSelected ? "取消全选" : "全选"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={exitSelectMode}
+                    className="inline-flex h-9 items-center gap-1 rounded-lg bg-zinc-900 px-3 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden />
+                    完成
+                  </button>
+                </>
+              )}
             </div>
           </div>
+
+          {!selectMode ? (
+            <p className="px-1 text-xs text-zinc-400">
+              长按任意文件或音频（或点右上角「多选」）即可多选批量加入云端、移出云端或删除。
+            </p>
+          ) : null}
 
           {activeDocs.length > 0 ? (
             <div className="space-y-3">
@@ -646,81 +768,70 @@ export function UnifiedFolderBookshelf({
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
                 {activeDocs.map((entry) => {
                   const id = itemId(entry);
-                  const href =
-                    entry.source === "cloud"
-                      ? `/import/${entry.doc.id}`
-                      : `/import/local/${entry.item.id}`;
-                  const isBusy = busyId === id;
+                  const checked = selectedIds.has(id);
                   return (
-                    <article
+                    <button
                       key={id}
-                      className="flex flex-col justify-between gap-3 rounded-2xl border border-zinc-200 bg-white p-4 shadow-card transition hover:border-brand-300"
+                      type="button"
+                      onPointerDown={() => startLongPress(id)}
+                      onPointerUp={clearLongPress}
+                      onPointerLeave={clearLongPress}
+                      onPointerCancel={clearLongPress}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        enterSelectWith(id);
+                      }}
+                      onClick={() => handleEntryClick(entry)}
+                      className={`flex select-none flex-col justify-between gap-2.5 rounded-2xl border p-4 text-left shadow-card transition ${
+                        checked
+                          ? "border-brand-500 bg-brand-50/40 ring-2 ring-brand-500/20"
+                          : "border-zinc-200 bg-white hover:border-brand-300"
+                      }`}
                     >
-                      <Link href={href} className="block space-y-2">
-                        <div className="flex items-center justify-between gap-2">
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          {selectMode ? (
+                            <span
+                              className={`flex h-5 w-5 items-center justify-center rounded-full border ${
+                                checked
+                                  ? "border-brand-600 bg-brand-600 text-white"
+                                  : "border-zinc-300 bg-white"
+                              }`}
+                            >
+                              {checked ? <Check className="h-3 w-3" aria-hidden /> : null}
+                            </span>
+                          ) : null}
                           <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-semibold uppercase text-zinc-600">
                             {itemKind(entry)}
                           </span>
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                              entry.source === "cloud"
-                                ? "bg-brand-50 text-brand-700"
-                                : "bg-zinc-100 text-zinc-600"
-                            }`}
-                          >
-                            {entry.source === "cloud" ? (
-                              <>
-                                <Cloud className="h-3 w-3" aria-hidden /> 云端
-                              </>
-                            ) : (
-                              <>
-                                <HardDrive className="h-3 w-3" aria-hidden /> 本机
-                              </>
-                            )}
-                          </span>
                         </div>
-                        <h4 className="line-clamp-2 text-sm font-bold text-zinc-900">
-                          {itemTitle(entry)}
-                        </h4>
-                        <p className="text-[11px] text-zinc-500">
-                          {formatSize(itemSize(entry))}
-                          {entry.source === "cloud" && entry.doc.lastPosition ? " · 已保存阅读进度" : ""}
-                          {entry.source === "local" && entry.item.lastPosition ? " · 已保存本机进度" : ""}
-                        </p>
-                      </Link>
-                      <div className="flex items-center justify-end gap-1.5 border-t border-zinc-100 pt-2.5">
-                        {entry.source === "local" ? (
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            onClick={() => void handleSyncLocalToCloud(entry.item)}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg bg-brand-50 px-2.5 text-[11px] font-semibold text-brand-700 hover:bg-brand-100 disabled:opacity-50"
-                          >
-                            {isBusy ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <CloudUpload className="h-3 w-3" aria-hidden />}
-                            加入云端
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            onClick={() => void handleMoveCloudToLocal(entry.doc)}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg bg-zinc-100 px-2.5 text-[11px] font-semibold text-zinc-700 hover:bg-zinc-200 disabled:opacity-50"
-                          >
-                            {isBusy ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <CloudOff className="h-3 w-3" aria-hidden />}
-                            移出云端
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={busyId !== null}
-                          onClick={() => void handleDeleteEntry(entry)}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
-                          aria-label={`删除 ${itemTitle(entry)}`}
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            entry.source === "cloud"
+                              ? "bg-brand-50 text-brand-700"
+                              : "bg-zinc-100 text-zinc-600"
+                          }`}
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                        </button>
+                          {entry.source === "cloud" ? (
+                            <>
+                              <Cloud className="h-3 w-3" aria-hidden /> 云端
+                            </>
+                          ) : (
+                            <>
+                              <HardDrive className="h-3 w-3" aria-hidden /> 本机
+                            </>
+                          )}
+                        </span>
                       </div>
-                    </article>
+                      <h4 className="line-clamp-2 text-sm font-bold text-zinc-900">
+                        {itemTitle(entry)}
+                      </h4>
+                      <p className="text-[11px] text-zinc-500">
+                        {formatSize(itemSize(entry))}
+                        {entry.source === "cloud" && entry.doc.lastPosition ? " · 已保存阅读进度" : ""}
+                        {entry.source === "local" && entry.item.lastPosition ? " · 已保存本机进度" : ""}
+                      </p>
+                    </button>
                   );
                 })}
               </div>
@@ -736,22 +847,42 @@ export function UnifiedFolderBookshelf({
               <div className="divide-y divide-zinc-100 overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-card">
                 {activeAudios.map((entry, idx) => {
                   const id = itemId(entry);
-                  const href =
-                    entry.source === "cloud"
-                      ? `/import/${entry.doc.id}`
-                      : `/import/local/${entry.item.id}`;
-                  const isBusy = busyId === id;
+                  const checked = selectedIds.has(id);
                   const dur = entry.source === "cloud" ? entry.doc.durationSec : entry.item.durationSec;
                   const cueCount = entry.source === "cloud" ? entry.doc.unitCount : entry.item.unitCount;
                   return (
-                    <div
+                    <button
                       key={id}
-                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-zinc-50/70"
+                      type="button"
+                      onPointerDown={() => startLongPress(id)}
+                      onPointerUp={clearLongPress}
+                      onPointerLeave={clearLongPress}
+                      onPointerCancel={clearLongPress}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        enterSelectWith(id);
+                      }}
+                      onClick={() => handleEntryClick(entry)}
+                      className={`flex w-full select-none items-center justify-between gap-3 px-4 py-3 text-left transition ${
+                        checked ? "bg-brand-50/50" : "hover:bg-zinc-50/70"
+                      }`}
                     >
-                      <Link href={href} className="flex min-w-0 flex-1 items-center gap-3">
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-50 text-xs font-bold text-brand-700">
-                          {idx + 1}
-                        </span>
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        {selectMode ? (
+                          <span
+                            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                              checked
+                                ? "border-brand-600 bg-brand-600 text-white"
+                                : "border-zinc-300 bg-white"
+                            }`}
+                          >
+                            {checked ? <Check className="h-3 w-3" aria-hidden /> : null}
+                          </span>
+                        ) : (
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-50 text-xs font-bold text-brand-700">
+                            {idx + 1}
+                          </span>
+                        )}
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-sm font-semibold text-zinc-900">
                             {itemTitle(entry)}
@@ -760,62 +891,23 @@ export function UnifiedFolderBookshelf({
                             <span>{formatSize(itemSize(entry))}</span>
                             {dur ? <span>{formatDuration(dur)}</span> : null}
                             {cueCount > 0 ? (
-                              <span className="text-brand-600 font-medium">{cueCount} 句字幕</span>
+                              <span className="font-medium text-brand-600">{cueCount} 句字幕</span>
                             ) : (
                               <span>未生成字幕</span>
                             )}
-                            <span
-                              className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                                entry.source === "cloud"
-                                  ? "bg-brand-50 text-brand-700"
-                                  : "bg-zinc-100 text-zinc-600"
-                              }`}
-                            >
-                              {entry.source === "cloud" ? "云端" : "本机"}
-                            </span>
                           </div>
                         </div>
-                      </Link>
-                      <div className="flex items-center gap-1.5">
-                        <Link
-                          href={href}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg bg-brand-600 px-2.5 text-[11px] font-semibold text-white hover:bg-brand-700"
-                        >
-                          <Play className="h-3 w-3" aria-hidden />
-                          精听
-                        </Link>
-                        {entry.source === "local" ? (
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            onClick={() => void handleSyncLocalToCloud(entry.item)}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg bg-brand-50 px-2.5 text-[11px] font-semibold text-brand-700 hover:bg-brand-100 disabled:opacity-50"
-                          >
-                            {isBusy ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <CloudUpload className="h-3 w-3" aria-hidden />}
-                            加入云端
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busyId !== null}
-                            onClick={() => void handleMoveCloudToLocal(entry.doc)}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg bg-zinc-100 px-2.5 text-[11px] font-semibold text-zinc-700 hover:bg-zinc-200 disabled:opacity-50"
-                          >
-                            {isBusy ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <CloudOff className="h-3 w-3" aria-hidden />}
-                            移出云端
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={busyId !== null}
-                          onClick={() => void handleDeleteEntry(entry)}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
-                          aria-label={`删除 ${itemTitle(entry)}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                        </button>
                       </div>
-                    </div>
+                      <span
+                        className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          entry.source === "cloud"
+                            ? "bg-brand-50 text-brand-700"
+                            : "bg-zinc-100 text-zinc-600"
+                        }`}
+                      >
+                        {entry.source === "cloud" ? "云端" : "本机"}
+                      </span>
+                    </button>
                   );
                 })}
               </div>
@@ -827,6 +919,56 @@ export function UnifiedFolderBookshelf({
               当前筛选下没有匹配文件。
             </div>
           ) : null}
+
+          {/* Sticky Bottom Batch Action Bar in Multi-Select Mode */}
+          {selectMode ? (
+            <div className="fixed inset-x-0 bottom-4 z-40 mx-auto flex max-w-xl flex-col gap-2 rounded-2xl border border-zinc-200 bg-white/95 px-4 py-3 shadow-elevated backdrop-blur-md">
+              {batchStatusLabel ? (
+                <div className="flex items-center gap-2 text-xs font-medium text-brand-700">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                  <span className="truncate">{batchStatusLabel}</span>
+                </div>
+              ) : null}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-600">
+                  已选 {selectedEntries.length} 项
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedLocalEntries.length > 0 ? (
+                    <button
+                      type="button"
+                      disabled={batchBusy}
+                      onClick={() => void handleBatchAddToCloud()}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 text-xs font-semibold text-white hover:bg-brand-700 disabled:opacity-50"
+                    >
+                      <CloudUpload className="h-3.5 w-3.5" aria-hidden />
+                      加入云端 ({selectedLocalEntries.length})
+                    </button>
+                  ) : null}
+                  {selectedCloudEntries.length > 0 ? (
+                    <button
+                      type="button"
+                      disabled={batchBusy}
+                      onClick={() => void handleBatchMoveToLocal()}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-50"
+                    >
+                      <CloudOff className="h-3.5 w-3.5" aria-hidden />
+                      移出云端 ({selectedCloudEntries.length})
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={batchBusy || selectedEntries.length === 0}
+                    onClick={() => void handleBatchDelete()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-red-50 px-3.5 text-xs font-semibold text-red-600 hover:bg-red-100 disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                    删除 ({selectedEntries.length})
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
         </section>
       ) : folderGroups.length === 0 && localLoaded ? (
         <div className="rounded-2xl border border-dashed border-zinc-200 bg-white p-8 text-center shadow-card">
@@ -835,7 +977,7 @@ export function UnifiedFolderBookshelf({
           </div>
           <h2 className="mt-4 text-base font-semibold text-zinc-900">书架还是空的</h2>
           <p className="mt-1 text-sm text-zinc-500">
-            点上方「导入本地文件」或「导入文件夹（单级）」，默认存入本机（不占云端空间），需要多端同步时再一键加入云端。
+            点上方「导入本地文件」或「导入文件夹（单级）」，默认存入本机（不占云端空间），需要多端同步时再长按多选加入云端。
           </p>
         </div>
       ) : (
@@ -851,7 +993,10 @@ export function UnifiedFolderBookshelf({
               <button
                 key={group.key}
                 type="button"
-                onClick={() => setActiveFolderKey(group.key)}
+                onClick={() => {
+                  exitSelectMode();
+                  setActiveFolderKey(group.key);
+                }}
                 className="group flex flex-col justify-between gap-4 rounded-2xl border border-zinc-200 bg-white p-5 text-left shadow-card transition hover:-translate-y-[2px] hover:border-brand-300 hover:shadow-elevated"
               >
                 <div className="flex items-start justify-between gap-3">
