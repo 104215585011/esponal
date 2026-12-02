@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-14 03:28
+// Timestamp: 2026-12-02 09:06
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -88,8 +88,13 @@ export function UpdateDialog({ visible, current, info, onDismiss }: UpdateDialog
     <Modal animationType="fade" onRequestClose={onDismiss} transparent visible={visible}>
       <View style={styles.backdrop}>
         <View style={styles.card}>
-          <Text style={styles.eyebrow}>Update</Text>
-          <Text style={styles.title}>发现新版本 {info?.latestVersion ?? ""}</Text>
+          <Text style={styles.eyebrow}>
+            {info?.isPrerelease ? "Admin Beta · 内测版" : "Update"}
+          </Text>
+          <Text style={styles.title}>
+            {info?.isPrerelease ? "发现内测版本 " : "发现新版本 "}
+            {info?.latestVersion ?? ""}
+          </Text>
           <Text style={styles.versionRow}>
             当前 {current}
             {info?.latestVersion ? `  →  最新 ${info.latestVersion}` : ""}
