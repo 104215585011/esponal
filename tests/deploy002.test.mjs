@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-15 01:55
+// Timestamp: 2026-12-02 09:06
 //
 // DEPLOY-002:app-version 探测不能依赖 GitHub releases 的列表顺序。
 //
@@ -19,8 +19,8 @@ test("DEPLOY-002 app-version picks the highest version numerically, not list ord
   assert.doesNotMatch(route, /releases\.find/);
 });
 
-test("DEPLOY-002 compareVersionDesc handles two-digit patch versions", () => {
-  // 从源码里把函数抠出来直接执行,验证 1.0.10 > 1.0.9 > 1.0.2
+test("DEPLOY-002 compareVersionDesc handles two-digit patch and SemVer prerelease versions", () => {
+  // 从源码里把函数抠出来直接执行,验证 1.0.10 > 1.0.9 > 1.0.2 且支持 -beta/-rc
   const match = /function compareVersionDesc\([^)]*\) \{[\s\S]*?\n\}/.exec(route);
   assert.ok(match, "compareVersionDesc should exist");
   // 源码是 TS,先剥掉参数类型标注再求值
@@ -28,4 +28,28 @@ test("DEPLOY-002 compareVersionDesc handles two-digit patch versions", () => {
   const fn = new Function(`return (${js})`)();
   const versions = ["1.0.9", "1.0.10", "1.0.2", "0.3.0"].sort(fn);
   assert.deepEqual(versions, ["1.0.10", "1.0.9", "1.0.2", "0.3.0"]);
+
+  const semverList = [
+    "1.1.0-beta.1",
+    "1.1.0",
+    "1.1.0-beta.10",
+    "1.1.0-beta.2",
+    "1.1.0-rc.1",
+    "1.0.41"
+  ].sort(fn);
+  assert.deepEqual(semverList, [
+    "1.1.0",
+    "1.1.0-rc.1",
+    "1.1.0-beta.10",
+    "1.1.0-beta.2",
+    "1.1.0-beta.1",
+    "1.0.41"
+  ]);
+});
+
+test("DEPLOY-002 app-version gates prerelease builds behind admin channel", () => {
+  assert.match(route, /findAdminUser/);
+  assert.match(route, /!item\.release\.prerelease/);
+  assert.match(route, /Vary:\s*"Authorization, Cookie"/);
+  assert.match(route, /X-Version-Channel/);
 });

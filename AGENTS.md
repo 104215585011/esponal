@@ -71,6 +71,7 @@ Claude1 → Gemini1 出设计稿 → Codex1 照设计稿实现 → Codex2 测试
 - 所有文件改动必须记录时间戳（格式：`YYYY-MM-DD HH:MM`）
 - 不改与当前功能无关的代码
 - 不提交 `.env` 或任何含密钥的文件
+- 移动端发版严格遵循 [`docs/VERSIONING.md`](./docs/VERSIONING.md)（SemVer 分级、内测包标 `prerelease: true` 仅推管理员、避免碎包）
 - 验证命令：`npm test`
 - 启动命令：`npm run dev`
 
