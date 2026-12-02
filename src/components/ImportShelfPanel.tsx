@@ -1,15 +1,15 @@
-// Timestamp: 2026-12-02 04:55
+// Timestamp: 2026-12-02 08:42
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as DocumentPicker from "expo-document-picker";
 import {
   ActivityIndicator,
   Alert,
+  Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
-  Pressable,
   View
 } from "react-native";
 import { useRouter } from "expo-router";
@@ -137,11 +137,9 @@ function formatEntryMeta(entry: UnifiedEntry): string {
 }
 
 /**
- * 统一文件夹书架（本机优先 + 可选云端同步）：
- * - 导入文件与单级文件夹默认保存到手机本机 Paths.document（不占云端空间）
- * - 顶部直观展示云端免费/会员空间（300M / 2G / 5G）与本机存储占用
- * - 文件夹内混合阅览 PDF / EPUB 文档与音频精听
- * - 任意文件/文件夹支持一键「加入云端」或「移出云端（保留本机）」
+ * 统一文件夹书架（本机优先 + 长按多选批量加入云端/移出云端/删除）：
+ * - 默认列表极简无多余按钮；长按任意音频或文档直接进入多选模式
+ * - 底部批量操作栏支持一键把勾选文件加入云端、移出云端（保留本机）或删除
  */
 export function ImportShelfPanel() {
   const router = useRouter();
@@ -155,10 +153,13 @@ export function ImportShelfPanel() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [importingLabel, setImportingLabel] = useState("");
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchLabel, setBatchLabel] = useState("");
   const [activeFolderKey, setActiveFolderKey] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(FOLDER_PAGE_SIZE);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -210,6 +211,29 @@ export function ImportShelfPanel() {
   useEffect(() => {
     void loadAll(false);
   }, [loadAll]);
+
+  const exitSelectMode = useCallback(() => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  }, []);
+
+  const toggleSelectId = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const enterSelectWith = useCallback((id: string) => {
+    setSelectMode(true);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
 
   const localTotalBytes = useMemo(
     () => localItems.reduce((sum, item) => sum + item.sizeBytes, 0),
@@ -278,8 +302,40 @@ export function ImportShelfPanel() {
     [filteredItems]
   );
 
+  const selectedEntries = useMemo(() => {
+    if (!activeGroup) return [];
+    return activeGroup.items.filter((e) => selectedIds.has(entryId(e)));
+  }, [activeGroup, selectedIds]);
+
+  const selectedLocals = useMemo(
+    () =>
+      selectedEntries.filter(
+        (e): e is { source: "local"; item: LocalLibraryItem } => e.source === "local"
+      ),
+    [selectedEntries]
+  );
+
+  const selectedClouds = useMemo(
+    () =>
+      selectedEntries.filter(
+        (e): e is { source: "cloud"; doc: ImportedDoc } => e.source === "cloud"
+      ),
+    [selectedEntries]
+  );
+
+  const allSelected =
+    filteredItems.length > 0 && filteredItems.every((e) => selectedIds.has(entryId(e)));
+
+  const handleToggleSelectAll = useCallback(() => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(filteredItems.map((e) => entryId(e))));
+    }
+  }, [allSelected, filteredItems]);
+
   const handleImportLocalFiles = useCallback(async () => {
-    if (!resolvedUserId || importingLabel) return;
+    if (!resolvedUserId || importingLabel || batchBusy) return;
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ["application/pdf", "application/epub+zip", "audio/*", "*/*"],
@@ -320,7 +376,7 @@ export function ImportShelfPanel() {
       } else {
         Alert.alert(
           "已保存到本机",
-          `成功导入 ${savedCount} 个文件到本机书架（不占云端空间）${skipped > 0 ? `，已跳过 ${skipped} 个不支持格式` : ""}。需要跨设备同步时可随时点「加入云端」。`
+          `成功导入 ${savedCount} 个文件到本机书架（不占云端空间）${skipped > 0 ? `，已跳过 ${skipped} 个不支持格式` : ""}。长按任意文件可多选加入云端或删除。`
         );
       }
     } catch (e) {
@@ -328,10 +384,10 @@ export function ImportShelfPanel() {
     } finally {
       setImportingLabel("");
     }
-  }, [activeGroup?.folderName, importingLabel, loadAll, resolvedUserId]);
+  }, [activeGroup?.folderName, batchBusy, importingLabel, loadAll, resolvedUserId]);
 
   const handleImportSingleLevelFolder = useCallback(async () => {
-    if (!resolvedUserId || importingLabel) return;
+    if (!resolvedUserId || importingLabel || batchBusy) return;
     setImportingLabel("请选择文件夹…");
     try {
       const res = await importSingleLevelFolderToLocalLibrary({
@@ -351,6 +407,7 @@ export function ImportShelfPanel() {
       }
 
       if (res.folderName) {
+        exitSelectMode();
         setActiveFolderKey(res.folderName);
       }
       const hints: string[] = [];
@@ -366,31 +423,44 @@ export function ImportShelfPanel() {
     } finally {
       setImportingLabel("");
     }
-  }, [importingLabel, loadAll, resolvedUserId]);
+  }, [batchBusy, exitSelectMode, importingLabel, loadAll, resolvedUserId]);
 
-  const handleSyncLocalToCloud = useCallback(
-    async (item: LocalLibraryItem) => {
-      if (!resolvedUserId || busyId) return;
-      setBusyId(`local:${item.id}`);
-      try {
+  const handleBatchAddToCloud = useCallback(async () => {
+    if (!resolvedUserId || selectedLocals.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    let synced = 0;
+    try {
+      for (let i = 0; i < selectedLocals.length; i += 1) {
+        const { item } = selectedLocals[i];
+        setBatchLabel(`正在加入云端 ${i + 1}/${selectedLocals.length} · ${item.title}`);
         await uploadLocalItemToCloud(item);
         await deleteLocalLibraryItem(resolvedUserId, item.id);
-        await loadAll(true);
-        Alert.alert("已加入云端", `「${item.title}」已上传到云端，可在多设备同步。`);
-      } catch (e) {
-        Alert.alert("上传云端失败", e instanceof Error ? e.message : "请检查网络或云端剩余空间");
-      } finally {
-        setBusyId(null);
+        synced += 1;
       }
-    },
-    [busyId, loadAll, resolvedUserId]
-  );
+      await loadAll(true);
+      exitSelectMode();
+      Alert.alert("已加入云端", `成功将 ${synced} 个文件上传到云端，可在多设备同步。`);
+    } catch (e) {
+      await loadAll(true);
+      Alert.alert(
+        synced > 0 ? "部分加入云端中止" : "加入云端失败",
+        `${synced > 0 ? `已完成 ${synced} 个，` : ""}${e instanceof Error ? e.message : "请检查网络或云端剩余空间"}`
+      );
+    } finally {
+      setBatchBusy(false);
+      setBatchLabel("");
+    }
+  }, [batchBusy, exitSelectMode, loadAll, resolvedUserId, selectedLocals]);
 
-  const handleMoveCloudToLocal = useCallback(
-    async (doc: ImportedDoc) => {
-      if (!resolvedUserId || busyId) return;
-      setBusyId(`cloud:${doc.id}`);
-      try {
+  const handleBatchMoveToLocal = useCallback(async () => {
+    if (!resolvedUserId || selectedClouds.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    let moved = 0;
+    let freedBytes = 0;
+    try {
+      for (let i = 0; i < selectedClouds.length; i += 1) {
+        const { doc } = selectedClouds[i];
+        setBatchLabel(`正在移出云端 ${i + 1}/${selectedClouds.length} · ${doc.title}`);
         const tempUri = await downloadCloudFileToTemp(doc.id, doc.kind, doc.mimeType);
         let transcript: LocalLibraryItem["transcript"] = null;
         if (doc.kind === "audio") {
@@ -415,38 +485,42 @@ export function ImportShelfPanel() {
           transcript
         });
         await apiFetch(`/api/import/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
-        await loadAll(true);
-        Alert.alert(
-          "已移出云端",
-          `「${doc.title}」已保存到本机并释放 ${formatFileSize(doc.sizeBytes)} 云端空间。`
-        );
-      } catch (e) {
-        Alert.alert("移出云端失败", e instanceof Error ? e.message : "请稍后重试");
-      } finally {
-        setBusyId(null);
+        moved += 1;
+        freedBytes += doc.sizeBytes ?? 0;
       }
-    },
-    [busyId, loadAll, prefs.learningLang, resolvedUserId]
-  );
-
-  const handleDeleteEntry = useCallback(
-    (entry: UnifiedEntry) => {
-      if (!resolvedUserId || busyId) return;
-      const label = entryTitle(entry);
+      await loadAll(true);
+      exitSelectMode();
       Alert.alert(
-        entry.source === "cloud" ? "删除云端文件" : "删除本机文件",
-        entry.source === "cloud"
-          ? `确定删除云端文件「${label}」吗？删除后将释放云端空间。`
-          : `确定删除本机文件「${label}」吗？`,
-        [
-          { text: "取消", style: "cancel" },
-          {
-            text: "删除",
-            style: "destructive",
-            onPress: () => {
-              setBusyId(entryId(entry));
-              void (async () => {
-                try {
+        "已移出云端",
+        `已将 ${moved} 个文件存回本机，并释放 ${formatFileSize(freedBytes)} 云端空间。`
+      );
+    } catch (e) {
+      await loadAll(true);
+      Alert.alert("移出云端失败", e instanceof Error ? e.message : "请稍后重试");
+    } finally {
+      setBatchBusy(false);
+      setBatchLabel("");
+    }
+  }, [batchBusy, exitSelectMode, loadAll, prefs.learningLang, resolvedUserId, selectedClouds]);
+
+  const handleBatchDelete = useCallback(() => {
+    if (!resolvedUserId || selectedEntries.length === 0 || batchBusy) return;
+    Alert.alert(
+      `删除 ${selectedEntries.length} 个文件`,
+      "确定删除选中的文件吗？其中云端文件删除后将释放云端空间。",
+      [
+        { text: "取消", style: "cancel" },
+        {
+          text: "删除",
+          style: "destructive",
+          onPress: () => {
+            setBatchBusy(true);
+            void (async () => {
+              let deleted = 0;
+              try {
+                for (let i = 0; i < selectedEntries.length; i += 1) {
+                  const entry = selectedEntries[i];
+                  setBatchLabel(`正在删除 ${i + 1}/${selectedEntries.length} · ${entryTitle(entry)}`);
                   if (entry.source === "local") {
                     await deleteLocalLibraryItem(resolvedUserId, entry.item.id);
                   } else {
@@ -454,62 +528,36 @@ export function ImportShelfPanel() {
                       method: "DELETE"
                     });
                   }
-                  await loadAll(true);
-                } catch (e) {
-                  Alert.alert("删除失败", e instanceof Error ? e.message : "请重试");
-                } finally {
-                  setBusyId(null);
+                  deleted += 1;
                 }
-              })();
-            }
+                await loadAll(true);
+                exitSelectMode();
+              } catch (e) {
+                await loadAll(true);
+                Alert.alert(
+                  "删除失败",
+                  `${deleted > 0 ? `已删除 ${deleted} 个，` : ""}${e instanceof Error ? e.message : "请重试"}`
+                );
+              } finally {
+                setBatchBusy(false);
+                setBatchLabel("");
+              }
+            })();
           }
-        ]
-      );
-    },
-    [busyId, loadAll, resolvedUserId]
-  );
-
-  const handleSyncFolderToCloud = useCallback(
-    async (group: FolderGroup) => {
-      if (!resolvedUserId || busyId) return;
-      const locals = group.items.filter(
-        (e): e is { source: "local"; item: LocalLibraryItem } => e.source === "local"
-      );
-      if (locals.length === 0) return;
-
-      setBusyId(`folder:${group.key}`);
-      let synced = 0;
-      try {
-        for (let i = 0; i < locals.length; i += 1) {
-          const item = locals[i].item;
-          setImportingLabel(`正在加入云端 ${i + 1}/${locals.length} · ${item.title}`);
-          await uploadLocalItemToCloud(item);
-          await deleteLocalLibraryItem(resolvedUserId, item.id);
-          synced += 1;
         }
-        await loadAll(true);
-        Alert.alert("同步完成", `已将 ${synced} 个文件加入云端。`);
-      } catch (e) {
-        await loadAll(true);
-        Alert.alert(
-          "部分上传中止",
-          `已同步 ${synced} 个文件，后续失败：${e instanceof Error ? e.message : "空间不足或网络错误"}`
-        );
-      } finally {
-        setImportingLabel("");
-        setBusyId(null);
-      }
-    },
-    [busyId, loadAll, resolvedUserId]
-  );
+      ]
+    );
+  }, [batchBusy, exitSelectMode, loadAll, resolvedUserId, selectedEntries]);
 
   const openEntry = useCallback(
     (entry: UnifiedEntry) => {
       const kind = entryKind(entry);
       const id = entry.source === "cloud" ? entry.doc.id : entry.item.id;
       const title = entryTitle(entry);
-      const lang = entry.source === "cloud" ? (entry.doc.language ?? prefs.learningLang) : entry.item.language;
-      const lastPosition = entry.source === "cloud" ? entry.doc.lastPosition : entry.item.lastPosition;
+      const lang =
+        entry.source === "cloud" ? (entry.doc.language ?? prefs.learningLang) : entry.item.language;
+      const lastPosition =
+        entry.source === "cloud" ? entry.doc.lastPosition : entry.item.lastPosition;
 
       if (kind === "audio") {
         router.push({
@@ -526,371 +574,421 @@ export function ImportShelfPanel() {
     [prefs.learningLang, router]
   );
 
+  const handlePressEntry = useCallback(
+    (entry: UnifiedEntry) => {
+      if (selectMode) {
+        toggleSelectId(entryId(entry));
+      } else {
+        openEntry(entry);
+      }
+    },
+    [openEntry, selectMode, toggleSelectId]
+  );
+
   const quotaPct = useMemo(() => {
     if (!quota || quota.unlimited || !quota.maxBytes || quota.maxBytes <= 0) return 0;
     return Math.min(100, Math.round((quota.usedBytes / quota.maxBytes) * 100));
   }, [quota]);
 
   return (
-    <ScrollView
-      contentContainerStyle={styles.container}
-      refreshControl={
-        <RefreshControl
-          onRefresh={() => void loadAll(true)}
-          refreshing={refreshing}
-          tintColor={colors.brand500}
-        />
-      }
-    >
-      {/* 顶部空间概览卡 + 本地/文件夹导入入口 */}
-      <View style={styles.quotaCard}>
-        <View style={styles.quotaHeader}>
-          <Text style={styles.quotaTitle}>
-            云端同步空间{quota ? `（${quota.tierLabel}）` : ""}
-          </Text>
-          <Text style={styles.quotaValue}>
-            {quota
-              ? `${formatFileSize(quota.usedBytes)} / ${quota.unlimited || quota.maxBytes === null ? "不限" : formatFileSize(quota.maxBytes)}`
-              : "加载中…"}
-          </Text>
-        </View>
-
-        {quota && !quota.unlimited && quota.maxBytes !== null ? (
-          <View style={styles.progressTrack}>
-            <View
-              style={[
-                styles.progressFill,
-                {
-                  width: `${Math.max(quota.usedBytes > 0 ? 3 : 0, quotaPct)}%`,
-                  backgroundColor: quotaPct >= 90 ? colors.danger : colors.brand500
-                }
-              ]}
-            />
-          </View>
-        ) : null}
-
-        <Text style={styles.quotaSub}>
-          {quota
-            ? `云端文件 ${quota.usedFiles}${quota.maxFiles ? `/${quota.maxFiles}` : ""} · `
-            : ""}
-          本机存储 {formatFileSize(localTotalBytes)}（{localItems.length} 个文件，不占云端空间）
-        </Text>
-
-        <View style={styles.importRow}>
-          <Pressable
-            disabled={Boolean(importingLabel || busyId)}
-            onPress={() => void handleImportLocalFiles()}
-            style={({ pressed }) => [
-              styles.importBtnSecondary,
-              pressed && styles.pressed,
-              Boolean(importingLabel || busyId) && styles.disabled
-            ]}
-          >
-            <AppIcon color={colors.brand700} name="book" size={16} />
-            <Text style={styles.importBtnSecondaryText}>导入本地文件</Text>
-          </Pressable>
-
-          <Pressable
-            disabled={Boolean(importingLabel || busyId)}
-            onPress={() => void handleImportSingleLevelFolder()}
-            style={({ pressed }) => [
-              styles.importBtnPrimary,
-              pressed && styles.pressed,
-              Boolean(importingLabel || busyId) && styles.disabled
-            ]}
-          >
-            <AppIcon color="#FFFFFF" name="shelf" size={16} />
-            <Text style={styles.importBtnPrimaryText}>导入文件夹（单级）</Text>
-          </Pressable>
-        </View>
-
-        {importingLabel ? (
-          <View style={styles.progressRow}>
-            <ActivityIndicator color={colors.brand600} size="small" />
-            <Text numberOfLines={1} style={styles.progressLabel}>
-              {importingLabel}
+    <View style={styles.root}>
+      <ScrollView
+        contentContainerStyle={[
+          styles.container,
+          selectMode && styles.containerWithBatchBar
+        ]}
+        refreshControl={
+          <RefreshControl
+            onRefresh={() => void loadAll(true)}
+            refreshing={refreshing}
+            tintColor={colors.brand500}
+          />
+        }
+      >
+        {/* 顶部空间概览卡 + 本地/文件夹导入入口 */}
+        <View style={styles.quotaCard}>
+          <View style={styles.quotaHeader}>
+            <Text style={styles.quotaTitle}>
+              云端同步空间{quota ? `（${quota.tierLabel}）` : ""}
             </Text>
-          </View>
-        ) : null}
-      </View>
-
-      {error ? <Text style={styles.errorText}>{error}</Text> : null}
-
-      {loading ? (
-        <View style={styles.centerBox}>
-          <ActivityIndicator color={colors.brand500} />
-          <Text style={styles.hintText}>正在加载书架…</Text>
-        </View>
-      ) : activeGroup ? (
-        /* 文件夹内部视图（混合展示文档 + 音频） */
-        <View style={styles.folderDetailWrap}>
-          <View style={styles.folderBar}>
-            <Pressable
-              onPress={() => {
-                setActiveFolderKey(null);
-                setSearchQuery("");
-                setVisibleCount(FOLDER_PAGE_SIZE);
-              }}
-              style={styles.backFolderBtn}
-            >
-              <Text style={styles.backFolderText}>‹ 全部文件夹</Text>
-            </Pressable>
-
-            {activeGroup.localCount > 0 ? (
-              <Pressable
-                disabled={Boolean(busyId || importingLabel)}
-                onPress={() => void handleSyncFolderToCloud(activeGroup)}
-                style={[styles.syncAllBtn, Boolean(busyId || importingLabel) && styles.disabled]}
-              >
-                <Text style={styles.syncAllBtnText}>
-                  本机 {activeGroup.localCount} 项加入云端
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-
-          <View style={styles.folderHeading}>
-            <Text style={styles.folderTitle}>{activeGroup.displayName}</Text>
-            <Text style={styles.folderSub}>
-              {[
-                activeGroup.docCount > 0 ? `${activeGroup.docCount} 本文档` : "",
-                activeGroup.audioCount > 0 ? `${activeGroup.audioCount} 条音频` : "",
-                formatFileSize(activeGroup.totalBytes)
-              ]
-                .filter(Boolean)
-                .join(" · ")}
+            <Text style={styles.quotaValue}>
+              {quota
+                ? `${formatFileSize(quota.usedBytes)} / ${quota.unlimited || quota.maxBytes === null ? "不限" : formatFileSize(quota.maxBytes)}`
+                : "加载中…"}
             </Text>
           </View>
 
-          {activeGroup.items.length > 6 ? (
-            <View style={styles.searchBox}>
-              <AppIcon color={colors.textTertiary} name="search" size={15} />
-              <TextInput
-                onChangeText={setSearchQuery}
-                placeholder="搜索文件夹内音频或文档…"
-                placeholderTextColor={colors.textTertiary}
-                style={styles.searchInput}
-                value={searchQuery}
+          {quota && !quota.unlimited && quota.maxBytes !== null ? (
+            <View style={styles.progressTrack}>
+              <View
+                style={[
+                  styles.progressFill,
+                  {
+                    width: `${Math.max(quota.usedBytes > 0 ? 3 : 0, quotaPct)}%`,
+                    backgroundColor: quotaPct >= 90 ? colors.danger : colors.brand500
+                  }
+                ]}
               />
             </View>
           ) : null}
 
-          {activeDocs.length > 0 ? (
-            <View style={styles.sectionBlock}>
-              <Text style={styles.sectionHeading}>可阅览文档（{activeDocs.length}）</Text>
-              {activeDocs.map((entry) => {
-                const id = entryId(entry);
-                const isBusy = busyId === id;
-                return (
-                  <View key={id} style={styles.itemCard}>
-                    <Pressable onPress={() => openEntry(entry)} style={styles.itemMain}>
-                      <View style={styles.badgeRow}>
-                        <Text style={styles.kindTag}>{entryKind(entry).toUpperCase()}</Text>
-                        <Text
-                          style={[
-                            styles.storageTag,
-                            entry.source === "cloud" ? styles.storageTagCloud : styles.storageTagLocal
-                          ]}
-                        >
-                          {entry.source === "cloud" ? "云端" : "本机"}
-                        </Text>
-                      </View>
-                      <Text numberOfLines={2} style={styles.itemTitle}>
-                        {entryTitle(entry)}
-                      </Text>
-                      <Text style={styles.itemMeta}>{formatEntryMeta(entry)}</Text>
-                    </Pressable>
-
-                    <View style={styles.itemActions}>
-                      {entry.source === "local" ? (
-                        <Pressable
-                          disabled={Boolean(busyId)}
-                          onPress={() => void handleSyncLocalToCloud(entry.item)}
-                          style={styles.actionCloudBtn}
-                        >
-                          {isBusy ? (
-                            <ActivityIndicator color={colors.brand700} size="small" />
-                          ) : (
-                            <Text style={styles.actionCloudText}>加入云端</Text>
-                          )}
-                        </Pressable>
-                      ) : (
-                        <Pressable
-                          disabled={Boolean(busyId)}
-                          onPress={() => void handleMoveCloudToLocal(entry.doc)}
-                          style={styles.actionLocalBtn}
-                        >
-                          {isBusy ? (
-                            <ActivityIndicator color={colors.text} size="small" />
-                          ) : (
-                            <Text style={styles.actionLocalText}>移出云端</Text>
-                          )}
-                        </Pressable>
-                      )}
-                      <Pressable
-                        disabled={Boolean(busyId)}
-                        onPress={() => handleDeleteEntry(entry)}
-                        style={styles.actionDeleteBtn}
-                      >
-                        <Text style={styles.actionDeleteText}>删除</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                );
-              })}
-            </View>
-          ) : null}
-
-          {activeAudios.length > 0 ? (
-            <View style={styles.sectionBlock}>
-              <Text style={styles.sectionHeading}>可精听音频（{activeAudios.length}）</Text>
-              {activeAudios.slice(0, visibleCount).map((entry, idx) => {
-                const id = entryId(entry);
-                const isBusy = busyId === id;
-                return (
-                  <View key={id} style={styles.itemCard}>
-                    <Pressable onPress={() => openEntry(entry)} style={styles.itemMain}>
-                      <View style={styles.badgeRow}>
-                        <Text style={styles.indexTag}>#{idx + 1}</Text>
-                        <Text
-                          style={[
-                            styles.storageTag,
-                            entry.source === "cloud" ? styles.storageTagCloud : styles.storageTagLocal
-                          ]}
-                        >
-                          {entry.source === "cloud" ? "云端" : "本机"}
-                        </Text>
-                      </View>
-                      <Text numberOfLines={2} style={styles.itemTitle}>
-                        {entryTitle(entry)}
-                      </Text>
-                      <Text style={styles.itemMeta}>{formatEntryMeta(entry)}</Text>
-                    </Pressable>
-
-                    <View style={styles.itemActions}>
-                      {entry.source === "local" ? (
-                        <Pressable
-                          disabled={Boolean(busyId)}
-                          onPress={() => void handleSyncLocalToCloud(entry.item)}
-                          style={styles.actionCloudBtn}
-                        >
-                          {isBusy ? (
-                            <ActivityIndicator color={colors.brand700} size="small" />
-                          ) : (
-                            <Text style={styles.actionCloudText}>加入云端</Text>
-                          )}
-                        </Pressable>
-                      ) : (
-                        <Pressable
-                          disabled={Boolean(busyId)}
-                          onPress={() => void handleMoveCloudToLocal(entry.doc)}
-                          style={styles.actionLocalBtn}
-                        >
-                          {isBusy ? (
-                            <ActivityIndicator color={colors.text} size="small" />
-                          ) : (
-                            <Text style={styles.actionLocalText}>移出云端</Text>
-                          )}
-                        </Pressable>
-                      )}
-                      <Pressable
-                        disabled={Boolean(busyId)}
-                        onPress={() => handleDeleteEntry(entry)}
-                        style={styles.actionDeleteBtn}
-                      >
-                        <Text style={styles.actionDeleteText}>删除</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                );
-              })}
-
-              {activeAudios.length > visibleCount ? (
-                <Pressable
-                  onPress={() => setVisibleCount((c) => c + FOLDER_PAGE_SIZE)}
-                  style={styles.loadMoreBtn}
-                >
-                  <Text style={styles.loadMoreText}>
-                    展开更多音频（还有 {activeAudios.length - visibleCount} 条）
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : null}
-        </View>
-      ) : folderGroups.length === 0 ? (
-        <View style={styles.emptyCard}>
-          <AppIcon color={colors.brand500} name="shelf" size={28} />
-          <Text style={styles.emptyTitle}>书架还是空的</Text>
-          <Text style={styles.emptySub}>
-            导入 PDF、EPUB 或音频文件夹，默认保存在手机本机（不占云端免费空间），需要跨设备同步时可一键加入云端。
+          <Text style={styles.quotaSub}>
+            {quota
+              ? `云端文件 ${quota.usedFiles}${quota.maxFiles ? `/${quota.maxFiles}` : ""} · `
+              : ""}
+            本机存储 {formatFileSize(localTotalBytes)}（{localItems.length} 个文件，不占云端空间）
           </Text>
+
+          <View style={styles.importRow}>
+            <Pressable
+              disabled={Boolean(importingLabel || batchBusy)}
+              onPress={() => void handleImportLocalFiles()}
+              style={({ pressed }) => [
+                styles.importBtnSecondary,
+                pressed && styles.pressed,
+                Boolean(importingLabel || batchBusy) && styles.disabled
+              ]}
+            >
+              <AppIcon color={colors.brand700} name="book" size={16} />
+              <Text style={styles.importBtnSecondaryText}>导入本地文件</Text>
+            </Pressable>
+
+            <Pressable
+              disabled={Boolean(importingLabel || batchBusy)}
+              onPress={() => void handleImportSingleLevelFolder()}
+              style={({ pressed }) => [
+                styles.importBtnPrimary,
+                pressed && styles.pressed,
+                Boolean(importingLabel || batchBusy) && styles.disabled
+              ]}
+            >
+              <AppIcon color="#FFFFFF" name="shelf" size={16} />
+              <Text style={styles.importBtnPrimaryText}>导入文件夹（单级）</Text>
+            </Pressable>
+          </View>
+
+          {importingLabel ? (
+            <View style={styles.progressRow}>
+              <ActivityIndicator color={colors.brand600} size="small" />
+              <Text numberOfLines={1} style={styles.progressLabel}>
+                {importingLabel}
+              </Text>
+            </View>
+          ) : null}
         </View>
-      ) : (
-        /* 文件夹卡片总览 */
-        <View style={styles.folderGrid}>
-          {folderGroups.map((group) => {
-            const storageBadge =
-              group.cloudCount > 0 && group.localCount > 0
-                ? "本机+云端"
-                : group.cloudCount > 0
-                  ? "云端同步"
-                  : "仅本机";
-            return (
+
+        {error ? <Text style={styles.errorText}>{error}</Text> : null}
+
+        {loading ? (
+          <View style={styles.centerBox}>
+            <ActivityIndicator color={colors.brand500} />
+            <Text style={styles.hintText}>正在加载书架…</Text>
+          </View>
+        ) : activeGroup ? (
+          <View style={styles.folderDetailWrap}>
+            <View style={styles.folderBar}>
               <Pressable
-                key={group.key}
                 onPress={() => {
-                  setActiveFolderKey(group.key);
+                  exitSelectMode();
+                  setActiveFolderKey(null);
                   setSearchQuery("");
                   setVisibleCount(FOLDER_PAGE_SIZE);
                 }}
-                style={({ pressed }) => [styles.folderCard, pressed && styles.pressed]}
+                style={styles.backFolderBtn}
               >
-                <View style={styles.folderCardTop}>
-                  <View style={styles.folderIconBox}>
-                    <AppIcon color={colors.brand600} name="shelf" size={20} />
-                  </View>
-                  <Text
-                    style={[
-                      styles.storageTag,
-                      group.cloudCount > 0 ? styles.storageTagCloud : styles.storageTagLocal
-                    ]}
-                  >
-                    {storageBadge}
-                  </Text>
-                </View>
-
-                <Text numberOfLines={2} style={styles.folderCardTitle}>
-                  {group.displayName}
-                </Text>
-                <Text style={styles.folderCardMeta}>
-                  {[
-                    group.docCount > 0 ? `${group.docCount} 文档` : "",
-                    group.audioCount > 0 ? `${group.audioCount} 音频` : "",
-                    formatFileSize(group.totalBytes)
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Text>
-
-                <View style={styles.folderCardFooter}>
-                  <Text style={styles.folderOpenLink}>点开文件夹阅览</Text>
-                  <Text style={styles.folderCountText}>共 {group.items.length} 项 ›</Text>
-                </View>
+                <Text style={styles.backFolderText}>‹ 全部文件夹</Text>
               </Pressable>
-            );
-          })}
+
+              {selectMode ? (
+                <View style={styles.selectHeaderActions}>
+                  <Pressable onPress={handleToggleSelectAll} style={styles.selectAllBtn}>
+                    <Text style={styles.selectAllBtnText}>
+                      {allSelected ? "取消全选" : "全选"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={batchBusy}
+                    onPress={exitSelectMode}
+                    style={styles.doneSelectBtn}
+                  >
+                    <Text style={styles.doneSelectBtnText}>完成</Text>
+                  </Pressable>
+                </View>
+              ) : (
+                <Text style={styles.longPressTip}>长按文件多选管理</Text>
+              )}
+            </View>
+
+            <View style={styles.folderHeading}>
+              <Text style={styles.folderTitle}>{activeGroup.displayName}</Text>
+              <Text style={styles.folderSub}>
+                {[
+                  activeGroup.docCount > 0 ? `${activeGroup.docCount} 本文档` : "",
+                  activeGroup.audioCount > 0 ? `${activeGroup.audioCount} 条音频` : "",
+                  formatFileSize(activeGroup.totalBytes)
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </Text>
+            </View>
+
+            {activeGroup.items.length > 6 ? (
+              <View style={styles.searchBox}>
+                <AppIcon color={colors.textTertiary} name="search" size={15} />
+                <TextInput
+                  onChangeText={setSearchQuery}
+                  placeholder="搜索文件夹内音频或文档…"
+                  placeholderTextColor={colors.textTertiary}
+                  style={styles.searchInput}
+                  value={searchQuery}
+                />
+              </View>
+            ) : null}
+
+            {activeDocs.length > 0 ? (
+              <View style={styles.sectionBlock}>
+                <Text style={styles.sectionHeading}>可阅览文档（{activeDocs.length}）</Text>
+                {activeDocs.map((entry) => {
+                  const id = entryId(entry);
+                  const checked = selectedIds.has(id);
+                  return (
+                    <Pressable
+                      key={id}
+                      delayLongPress={360}
+                      onLongPress={() => enterSelectWith(id)}
+                      onPress={() => handlePressEntry(entry)}
+                      style={({ pressed }) => [
+                        styles.itemCard,
+                        checked && styles.itemCardSelected,
+                        pressed && styles.pressed
+                      ]}
+                    >
+                      <View style={styles.itemRowInner}>
+                        {selectMode ? (
+                          <View style={[styles.checkbox, checked && styles.checkboxChecked]}>
+                            {checked ? <Text style={styles.checkboxMark}>✓</Text> : null}
+                          </View>
+                        ) : null}
+                        <View style={styles.itemMain}>
+                          <View style={styles.badgeRow}>
+                            <Text style={styles.kindTag}>{entryKind(entry).toUpperCase()}</Text>
+                            <Text
+                              style={[
+                                styles.storageTag,
+                                entry.source === "cloud"
+                                  ? styles.storageTagCloud
+                                  : styles.storageTagLocal
+                              ]}
+                            >
+                              {entry.source === "cloud" ? "云端" : "本机"}
+                            </Text>
+                          </View>
+                          <Text numberOfLines={2} style={styles.itemTitle}>
+                            {entryTitle(entry)}
+                          </Text>
+                          <Text style={styles.itemMeta}>{formatEntryMeta(entry)}</Text>
+                        </View>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
+
+            {activeAudios.length > 0 ? (
+              <View style={styles.sectionBlock}>
+                <Text style={styles.sectionHeading}>可精听音频（{activeAudios.length}）</Text>
+                {activeAudios.slice(0, visibleCount).map((entry, idx) => {
+                  const id = entryId(entry);
+                  const checked = selectedIds.has(id);
+                  return (
+                    <Pressable
+                      key={id}
+                      delayLongPress={360}
+                      onLongPress={() => enterSelectWith(id)}
+                      onPress={() => handlePressEntry(entry)}
+                      style={({ pressed }) => [
+                        styles.itemCard,
+                        checked && styles.itemCardSelected,
+                        pressed && styles.pressed
+                      ]}
+                    >
+                      <View style={styles.itemRowInner}>
+                        {selectMode ? (
+                          <View style={[styles.checkbox, checked && styles.checkboxChecked]}>
+                            {checked ? <Text style={styles.checkboxMark}>✓</Text> : null}
+                          </View>
+                        ) : null}
+                        <View style={styles.itemMain}>
+                          <View style={styles.badgeRow}>
+                            <Text style={styles.indexTag}>#{idx + 1}</Text>
+                            <Text
+                              style={[
+                                styles.storageTag,
+                                entry.source === "cloud"
+                                  ? styles.storageTagCloud
+                                  : styles.storageTagLocal
+                              ]}
+                            >
+                              {entry.source === "cloud" ? "云端" : "本机"}
+                            </Text>
+                          </View>
+                          <Text numberOfLines={2} style={styles.itemTitle}>
+                            {entryTitle(entry)}
+                          </Text>
+                          <Text style={styles.itemMeta}>{formatEntryMeta(entry)}</Text>
+                        </View>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+
+                {activeAudios.length > visibleCount ? (
+                  <Pressable
+                    onPress={() => setVisibleCount((c) => c + FOLDER_PAGE_SIZE)}
+                    style={styles.loadMoreBtn}
+                  >
+                    <Text style={styles.loadMoreText}>
+                      展开更多音频（还有 {activeAudios.length - visibleCount} 条）
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        ) : folderGroups.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <AppIcon color={colors.brand500} name="shelf" size={28} />
+            <Text style={styles.emptyTitle}>书架还是空的</Text>
+            <Text style={styles.emptySub}>
+              导入 PDF、EPUB 或音频文件夹，默认保存在手机本机（不占云端免费空间），长按文件夹内的任意文件即可多选加入云端或删除。
+            </Text>
+          </View>
+        ) : (
+          <View style={styles.folderGrid}>
+            {folderGroups.map((group) => {
+              const storageBadge =
+                group.cloudCount > 0 && group.localCount > 0
+                  ? "本机+云端"
+                  : group.cloudCount > 0
+                    ? "云端同步"
+                    : "仅本机";
+              return (
+                <Pressable
+                  key={group.key}
+                  onPress={() => {
+                    exitSelectMode();
+                    setActiveFolderKey(group.key);
+                    setSearchQuery("");
+                    setVisibleCount(FOLDER_PAGE_SIZE);
+                  }}
+                  style={({ pressed }) => [styles.folderCard, pressed && styles.pressed]}
+                >
+                  <View style={styles.folderCardTop}>
+                    <View style={styles.folderIconBox}>
+                      <AppIcon color={colors.brand600} name="shelf" size={20} />
+                    </View>
+                    <Text
+                      style={[
+                        styles.storageTag,
+                        group.cloudCount > 0 ? styles.storageTagCloud : styles.storageTagLocal
+                      ]}
+                    >
+                      {storageBadge}
+                    </Text>
+                  </View>
+
+                  <Text numberOfLines={2} style={styles.folderCardTitle}>
+                    {group.displayName}
+                  </Text>
+                  <Text style={styles.folderCardMeta}>
+                    {[
+                      group.docCount > 0 ? `${group.docCount} 文档` : "",
+                      group.audioCount > 0 ? `${group.audioCount} 音频` : "",
+                      formatFileSize(group.totalBytes)
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </Text>
+
+                  <View style={styles.folderCardFooter}>
+                    <Text style={styles.folderOpenLink}>点开文件夹阅览</Text>
+                    <Text style={styles.folderCountText}>共 {group.items.length} 项 ›</Text>
+                  </View>
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
+      </ScrollView>
+
+      {/* 长按多选底部操作栏 */}
+      {selectMode && activeGroup ? (
+        <View style={styles.batchBar}>
+          {batchLabel ? (
+            <View style={styles.batchProgressRow}>
+              <ActivityIndicator color={colors.brand600} size="small" />
+              <Text numberOfLines={1} style={styles.batchProgressText}>
+                {batchLabel}
+              </Text>
+            </View>
+          ) : null}
+          <View style={styles.batchButtonsRow}>
+            <Text style={styles.batchCountText}>已选 {selectedEntries.length} 项</Text>
+            <View style={styles.batchActionGroup}>
+              {selectedLocals.length > 0 ? (
+                <Pressable
+                  disabled={batchBusy}
+                  onPress={() => void handleBatchAddToCloud()}
+                  style={[styles.batchCloudBtn, batchBusy && styles.disabled]}
+                >
+                  <Text style={styles.batchCloudBtnText}>
+                    加入云端 ({selectedLocals.length})
+                  </Text>
+                </Pressable>
+              ) : null}
+              {selectedClouds.length > 0 ? (
+                <Pressable
+                  disabled={batchBusy}
+                  onPress={() => void handleBatchMoveToLocal()}
+                  style={[styles.batchLocalBtn, batchBusy && styles.disabled]}
+                >
+                  <Text style={styles.batchLocalBtnText}>
+                    移出云端 ({selectedClouds.length})
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                disabled={batchBusy || selectedEntries.length === 0}
+                onPress={handleBatchDelete}
+                style={[
+                  styles.batchDeleteBtn,
+                  (batchBusy || selectedEntries.length === 0) && styles.disabled
+                ]}
+              >
+                <Text style={styles.batchDeleteBtnText}>
+                  删除 ({selectedEntries.length})
+                </Text>
+              </Pressable>
+            </View>
+          </View>
         </View>
-      )}
-    </ScrollView>
+      ) : null}
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1
+  },
   container: {
     padding: spacing.md,
     paddingBottom: 96,
     gap: spacing.md
+  },
+  containerWithBatchBar: {
+    paddingBottom: 150
   },
   quotaCard: {
     backgroundColor: colors.surface,
@@ -1090,16 +1188,38 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: colors.text
   },
-  syncAllBtn: {
-    paddingVertical: 7,
+  longPressTip: {
+    fontSize: 11,
+    color: colors.textTertiary
+  },
+  selectHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8
+  },
+  selectAllBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border
+  },
+  selectAllBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.text
+  },
+  doneSelectBtn: {
+    paddingVertical: 6,
     paddingHorizontal: 12,
     borderRadius: radius.sm,
-    backgroundColor: colors.brand600
+    backgroundColor: colors.text
   },
-  syncAllBtnText: {
-    color: "#FFFFFF",
+  doneSelectBtnText: {
     fontSize: 12,
-    fontWeight: "700"
+    fontWeight: "700",
+    color: "#FFFFFF"
   },
   folderHeading: {
     gap: 2
@@ -1143,10 +1263,38 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.border,
-    padding: 12,
+    padding: 12
+  },
+  itemCardSelected: {
+    borderColor: colors.brand500,
+    backgroundColor: colors.brand50
+  },
+  itemRowInner: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 10
   },
+  checkbox: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  checkboxChecked: {
+    borderColor: colors.brand600,
+    backgroundColor: colors.brand600
+  },
+  checkboxMark: {
+    color: "#FFFFFF",
+    fontSize: 12,
+    fontWeight: "800"
+  },
   itemMain: {
+    flex: 1,
     gap: 4
   },
   badgeRow: {
@@ -1197,47 +1345,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: colors.textSecondary
   },
-  itemActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-end",
-    gap: 8,
-    borderTopWidth: 1,
-    borderTopColor: colors.surfaceMuted,
-    paddingTop: 8
-  },
-  actionCloudBtn: {
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: radius.sm,
-    backgroundColor: colors.brand50
-  },
-  actionCloudText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: colors.brand700
-  },
-  actionLocalBtn: {
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceMuted
-  },
-  actionLocalText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: colors.text
-  },
-  actionDeleteBtn: {
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: radius.sm
-  },
-  actionDeleteText: {
-    fontSize: 11,
-    fontWeight: "600",
-    color: colors.danger
-  },
   loadMoreBtn: {
     paddingVertical: 12,
     borderRadius: radius.md,
@@ -1251,10 +1358,90 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: colors.brand600
   },
+  batchBar: {
+    position: "absolute",
+    left: 12,
+    right: 12,
+    bottom: 12,
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 8,
+    elevation: 6,
+    shadowColor: "#000000",
+    shadowOpacity: 0.12,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 }
+  },
+  batchProgressRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8
+  },
+  batchProgressText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "600",
+    color: colors.brand700
+  },
+  batchButtonsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    flexWrap: "wrap"
+  },
+  batchCountText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.textSecondary
+  },
+  batchActionGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexWrap: "wrap"
+  },
+  batchCloudBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: radius.sm,
+    backgroundColor: colors.brand600
+  },
+  batchCloudBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#FFFFFF"
+  },
+  batchLocalBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surfaceMuted
+  },
+  batchLocalBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.text
+  },
+  batchDeleteBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: radius.sm,
+    backgroundColor: colors.dangerBg
+  },
+  batchDeleteBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.danger
+  },
   pressed: {
     opacity: 0.85
   },
   disabled: {
-    opacity: 0.5
+    opacity: 0.45
   }
 });
