@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-01 20:38
+// Timestamp: 2026-12-03 17:18
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
@@ -249,7 +249,10 @@ export async function POST(request: Request) {
       );
       if (!fullAsr.ok || fullAsr.cues.length === 0) {
         return NextResponse.json(
-          { error: fullAsr.ok ? "empty_transcript" : fullAsr.error },
+          {
+            error: fullAsr.ok ? "empty_transcript" : fullAsr.error,
+            ...(!fullAsr.ok && fullAsr.detail ? { detail: fullAsr.detail } : {}),
+          },
           { status: fullAsr.ok ? 502 : fullAsr.status }
         );
       }

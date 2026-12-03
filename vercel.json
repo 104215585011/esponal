@@ -8,6 +8,12 @@
     "src/app/api/import/[id]/subtitles/route.ts": {
       "maxDuration": 60
     },
+    "src/app/api/import/local-subtitles/route.ts": {
+      "maxDuration": 60
+    },
+    "src/app/api/import/parse-local/route.ts": {
+      "maxDuration": 60
+    },
     "src/app/api/tts/route.ts": {
       "maxDuration": 15
     }

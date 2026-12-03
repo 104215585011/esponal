@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 23:48
+// Timestamp: 2026-12-03 17:18
 import { meteredFetch } from "@/lib/api-usage";
 import { normalizeLanguage } from "@/lib/languages";
 import { parseId3v2Size } from "@/lib/podcast-transcript";
@@ -110,42 +110,54 @@ export async function attachChineseTranslationsToCues(
 ): Promise<AudioTranscriptCue[]> {
   if (cues.length === 0) return cues;
   const result = cues.map((cue) => ({ ...cue }));
-  const CHUNK_SIZE = 35;
-
+  const CHUNK_SIZE = 45;
+  const offsets: number[] = [];
   for (let offset = 0; offset < result.length; offset += CHUNK_SIZE) {
-    const slice = result.slice(offset, offset + CHUNK_SIZE);
-    const translations = await translateBatchWithLlm(
-      slice.map((c) => c.text),
-      language
-    );
-    if (translations) {
-      for (let i = 0; i < slice.length; i += 1) {
-        const zh = translations[i]?.trim();
-        if (zh) {
-          result[offset + i].zh = zh;
-        }
-      }
-    } else {
-      // Fallback: per-line translate (bounded concurrency) for up to 20 lines
-      const limit = Math.min(slice.length, 20);
-      let cursor = 0;
-      const workers = Array.from({ length: Math.min(4, limit) }, async () => {
-        while (cursor < limit) {
-          const i = cursor;
-          cursor += 1;
-          try {
-            const tr = await translateTextToZh(slice[i].text, language);
-            if (tr?.translation) {
-              result[offset + i].zh = tr.translation;
-            }
-          } catch {
-            // keep cue without zh
+    offsets.push(offset);
+  }
+
+  let nextIdx = 0;
+  const concurrency = Math.min(4, offsets.length);
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (nextIdx < offsets.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      const offset = offsets[idx]!;
+      const slice = result.slice(offset, offset + CHUNK_SIZE);
+      const translations = await translateBatchWithLlm(
+        slice.map((c) => c.text),
+        language
+      );
+      if (translations) {
+        for (let i = 0; i < slice.length; i += 1) {
+          const zh = translations[i]?.trim();
+          if (zh) {
+            result[offset + i].zh = zh;
           }
         }
-      });
-      await Promise.all(workers);
+      } else {
+        // Fallback: per-line translate (bounded concurrency) for up to 20 lines
+        const limit = Math.min(slice.length, 20);
+        let cursor = 0;
+        const lineWorkers = Array.from({ length: Math.min(4, limit) }, async () => {
+          while (cursor < limit) {
+            const i = cursor;
+            cursor += 1;
+            try {
+              const tr = await translateTextToZh(slice[i].text, language);
+              if (tr?.translation) {
+                result[offset + i].zh = tr.translation;
+              }
+            } catch {
+              // keep cue without zh
+            }
+          }
+        });
+        await Promise.all(lineWorkers);
+      }
     }
-  }
+  });
+  await Promise.all(workers);
 
   return result;
 }

@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-01 20:56
+// Timestamp: 2026-12-03 17:18
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
@@ -111,6 +111,8 @@ export function LocalImportViewerClient({
     }
 
     try {
+      let uploadErrorDetail = "";
+
       // Step 1: Try temporary OSS presign -> direct PUT -> DashScope full-track ASR -> auto-delete temp file
       const presignRes = await fetch("/api/import/local-subtitles", {
         method: "POST",
@@ -151,10 +153,12 @@ export function LocalImportViewerClient({
             durationSec?: number;
             chargedCredits?: number;
             error?: string | { code?: string; message?: string };
+            detail?: string;
           };
           if (!asrRes.ok) {
             const msg = typeof data.error === "object" ? data.error?.message : data.error;
-            return { error: msg || `生成字幕失败 (${asrRes.status})` };
+            const suffix = data.detail ? `：${data.detail}` : "";
+            return { error: `${msg || `生成字幕失败 (${asrRes.status})`}${suffix}` };
           }
           if (Array.isArray(data.cues) && data.cues.length > 0) {
             await updateLocalImportTranscript(userId, localId, data.cues, data.durationSec);
@@ -166,6 +170,18 @@ export function LocalImportViewerClient({
           }
           return { error: "未识别出有效字幕内容。" };
         }
+        uploadErrorDetail = putRes
+          ? `对象存储拒绝上传 (HTTP ${putRes.status})`
+          : "对象存储直传被拦截或网络中断（请确认 OSS 跨域 CORS 已放行 PUT）";
+      } else {
+        const errData = (await presignRes.json().catch(() => ({}))) as {
+          error?: string | { message?: string };
+        };
+        const errMsg = typeof errData.error === "object" ? errData.error?.message : errData.error;
+        if (presignRes.status === 401 || presignRes.status === 402 || presignRes.status === 429) {
+          return { error: errMsg || `请求受限 (${presignRes.status})` };
+        }
+        uploadErrorDetail = `获取上传签名失败 (${presignRes.status}${errMsg ? ` ${errMsg}` : ""})`;
       }
 
       // Step 2: Fallback FormData upload for <=4MB files when direct OSS PUT fails
@@ -198,7 +214,11 @@ export function LocalImportViewerClient({
         }
       }
 
-      return { error: "临时上传音频失败，请检查网络连接后重试。" };
+      return {
+        error: uploadErrorDetail
+          ? `临时上传音频失败：${uploadErrorDetail}`
+          : "临时上传音频失败，请检查网络连接后重试。",
+      };
     } catch {
       return { error: "网络异常，生成字幕失败，请稍后重试。" };
     }
