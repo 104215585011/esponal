@@ -283,3 +283,156 @@ export async function presignDelete(input: Omit<PresignInput, "contentType">) {
     expiresSeconds: input.expiresSeconds ?? DEFAULT_GET_EXPIRES_SECONDS,
   });
 }
+
+function presignAliyunOssMultipartUrl(input: {
+  method: "POST" | "PUT" | "DELETE";
+  key: string;
+  contentType?: string;
+  subResourceQuery: string;
+  canonicalSubResource: string;
+  expiresSeconds?: number;
+  cfg: AliyunOssConfig;
+}) {
+  const expiresSeconds = input.expiresSeconds ?? 1800;
+  const expires = Math.floor(Date.now() / 1000) + Math.max(60, Math.floor(expiresSeconds));
+  const cleanKey = input.key.replace(/^\/+/, "");
+  const contentType = input.contentType ?? "";
+  const canonicalResource = `/${input.cfg.bucket}/${cleanKey}?${input.canonicalSubResource}`;
+  const stringToSign = [
+    input.method,
+    "",
+    contentType,
+    String(expires),
+    canonicalResource,
+  ].join("\n");
+  const signature = createHmac("sha1", input.cfg.accessKeySecret)
+    .update(stringToSign)
+    .digest("base64");
+  const authQuery = [
+    `OSSAccessKeyId=${encodeURIComponent(input.cfg.accessKeyId)}`,
+    `Expires=${expires}`,
+    `Signature=${encodeURIComponent(signature)}`,
+  ].join("&");
+  const host = input.cfg.customDomain || `${input.cfg.bucket}.${input.cfg.regionHost}.aliyuncs.com`;
+  return `https://${host}/${encodeKeyPath(cleanKey)}?${input.subResourceQuery}&${authQuery}`;
+}
+
+export async function initiateOssMultipartUpload(input: {
+  key: string;
+  contentType: string;
+}): Promise<{ uploadId: string }> {
+  const cfg = getAliyunOssConfig();
+  if (!cfg) {
+    throw new Error("Aliyun OSS is not configured");
+  }
+  const url = presignAliyunOssMultipartUrl({
+    method: "POST",
+    key: input.key,
+    contentType: input.contentType,
+    subResourceQuery: "uploads",
+    canonicalSubResource: "uploads",
+    expiresSeconds: 300,
+    cfg,
+  });
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": input.contentType },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const xml = await res.text();
+  if (!res.ok) {
+    const code = /<Code>([^<]+)<\/Code>/i.exec(xml)?.[1] ?? "";
+    throw new Error(`OSS initiate multipart failed (${res.status}${code ? ` ${code}` : ""})`);
+  }
+  const uploadId = /<UploadId>([^<]+)<\/UploadId>/i.exec(xml)?.[1]?.trim();
+  if (!uploadId) {
+    throw new Error("OSS initiate multipart missing UploadId");
+  }
+  return { uploadId };
+}
+
+export function presignOssUploadPart(input: {
+  key: string;
+  uploadId: string;
+  partNumber: number;
+  contentType?: string;
+  expiresSeconds?: number;
+}): string {
+  const cfg = getAliyunOssConfig();
+  if (!cfg) {
+    throw new Error("Aliyun OSS is not configured");
+  }
+  const partNumber = Math.max(1, Math.floor(input.partNumber));
+  const uploadId = input.uploadId.trim();
+  const contentType = input.contentType ?? "application/octet-stream";
+  const canonicalSubResource = `partNumber=${partNumber}&uploadId=${uploadId}`;
+  const subResourceQuery = `partNumber=${partNumber}&uploadId=${encodeURIComponent(uploadId)}`;
+  return presignAliyunOssMultipartUrl({
+    method: "PUT",
+    key: input.key,
+    contentType,
+    subResourceQuery,
+    canonicalSubResource,
+    expiresSeconds: input.expiresSeconds ?? 1800,
+    cfg,
+  });
+}
+
+export async function completeOssMultipartUpload(input: {
+  key: string;
+  uploadId: string;
+  parts: Array<{ partNumber: number; etag: string }>;
+}): Promise<void> {
+  const cfg = getAliyunOssConfig();
+  if (!cfg) {
+    throw new Error("Aliyun OSS is not configured");
+  }
+  const uploadId = input.uploadId.trim();
+  const sorted = [...input.parts].sort((a, b) => a.partNumber - b.partNumber);
+  const partsXml = sorted
+    .map((p) => {
+      const cleanEtag = p.etag.trim().replace(/^"+|"+$/g, "");
+      return `<Part><PartNumber>${Math.floor(p.partNumber)}</PartNumber><ETag>"${cleanEtag}"</ETag></Part>`;
+    })
+    .join("");
+  const bodyXml = `<CompleteMultipartUpload>${partsXml}</CompleteMultipartUpload>`;
+  const url = presignAliyunOssMultipartUrl({
+    method: "POST",
+    key: input.key,
+    contentType: "application/xml",
+    subResourceQuery: `uploadId=${encodeURIComponent(uploadId)}`,
+    canonicalSubResource: `uploadId=${uploadId}`,
+    expiresSeconds: 300,
+    cfg,
+  });
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/xml" },
+    body: bodyXml,
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) {
+    const xml = await res.text().catch(() => "");
+    const code = /<Code>([^<]+)<\/Code>/i.exec(xml)?.[1] ?? "";
+    throw new Error(`OSS complete multipart failed (${res.status}${code ? ` ${code}` : ""})`);
+  }
+}
+
+export async function abortOssMultipartUpload(input: {
+  key: string;
+  uploadId: string;
+}): Promise<void> {
+  const cfg = getAliyunOssConfig();
+  if (!cfg) return;
+  const uploadId = input.uploadId.trim();
+  const url = presignAliyunOssMultipartUrl({
+    method: "DELETE",
+    key: input.key,
+    contentType: "",
+    subResourceQuery: `uploadId=${encodeURIComponent(uploadId)}`,
+    canonicalSubResource: `uploadId=${uploadId}`,
+    expiresSeconds: 180,
+    cfg,
+  });
+  await fetch(url, { method: "DELETE", signal: AbortSignal.timeout(10_000) }).catch(() => undefined);
+}

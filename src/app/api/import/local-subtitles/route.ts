@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-03 17:18
+// Timestamp: 2026-12-03 18:36
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
@@ -12,8 +12,11 @@ import { spendCredits } from "@/lib/credits/service";
 import {
   inferAudioExtension,
   inferAudioMimeType,
+  pollDashScopeAsrTaskOnce,
+  submitDashScopeAsrTask,
   transcribeAudioSliceWithDashScope,
-  transcribeAudioUrlWithDashScopeAsr
+  transcribeAudioUrlWithDashScopeAsr,
+  translateCueTextsBatch
 } from "@/lib/import/audio-subtitles";
 import { normalizeLanguage } from "@/lib/languages";
 import { aiHeavyLimiter, checkRateLimit, getRetryAfterSec } from "@/lib/ratelimit";
@@ -55,22 +58,21 @@ export async function POST(request: Request) {
     );
   }
 
-  const denied = await checkAdminFeature(userId, "subtitle");
-  if (denied) return denied;
-
-  const rateLimit = await checkRateLimit(aiHeavyLimiter, request, userId);
-  if (!rateLimit.allowed) {
-    const retryAfterSec = getRetryAfterSec(rateLimit.reset);
-    return NextResponse.json(
-      { error: "rate limited", retryAfterSec },
-      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
-    );
-  }
-
   const contentTypeHeader = (request.headers.get("content-type") ?? "").toLowerCase();
 
   // Fallback direct FormData path for small local audio files (<= 4MB)
   if (contentTypeHeader.includes("multipart/form-data")) {
+    const denied = await checkAdminFeature(userId, "subtitle");
+    if (denied) return denied;
+
+    const rateLimit = await checkRateLimit(aiHeavyLimiter, request, userId);
+    if (!rateLimit.allowed) {
+      const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+      return NextResponse.json(
+        { error: "rate limited", retryAfterSec },
+        { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+      );
+    }
     let formData: FormData;
     try {
       formData = await request.formData();
@@ -184,13 +186,31 @@ export async function POST(request: Request) {
     mimeType?: unknown;
     sizeBytes?: unknown;
     tmpOssKey?: unknown;
+    taskId?: unknown;
+    model?: unknown;
     language?: unknown;
     durationSec?: unknown;
+    texts?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
   } catch {
     return NextResponse.json({ error: "invalid_json" }, { status: 400 });
+  }
+
+  const isContinuationAction = body.action === "poll-asr" || body.action === "translate-cues";
+  const denied = await checkAdminFeature(userId, "subtitle", !isContinuationAction);
+  if (denied) return denied;
+
+  if (!isContinuationAction) {
+    const rateLimit = await checkRateLimit(aiHeavyLimiter, request, userId);
+    if (!rateLimit.allowed) {
+      const retryAfterSec = getRetryAfterSec(rateLimit.reset);
+      return NextResponse.json(
+        { error: "rate limited", retryAfterSec },
+        { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+      );
+    }
   }
 
   if (body.action === "presign") {
@@ -282,6 +302,146 @@ export async function POST(request: Request) {
       }
       await lock.release();
     }
+  }
+
+  if (body.action === "start-asr") {
+    const tmpOssKey = typeof body.tmpOssKey === "string" ? body.tmpOssKey.trim() : "";
+    if (!tmpOssKey.startsWith(`tmp-asr/${userId}/`)) {
+      return NextResponse.json({ error: "invalid_tmp_key" }, { status: 400 });
+    }
+    const language = normalizeLanguage(typeof body.language === "string" ? body.language : "es");
+    const rawDur = typeof body.durationSec === "number" ? body.durationSec : Number(body.durationSec);
+    const estDurationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : 60;
+
+    const budget = await checkGlobalAiBudget("dashscope", userId, 1);
+    if (!budget.allowed) return aiBudgetExceededResponse();
+
+    const estCostMinor = calculateAudioSubtitleCostMinor(estDurationSec);
+    const guard = await requireCredits(userId, estCostMinor);
+    if (!guard.ok) {
+      const status = guard.code === "UNAUTHORIZED" ? 401 : 402;
+      return NextResponse.json(
+        {
+          error: {
+            code: guard.code,
+            message: guard.code === "UNAUTHORIZED" ? "请先登录" : "配额不足，请先充值或等待下月刷新"
+          }
+        },
+        { status }
+      );
+    }
+
+    const signedGetUrl = await presignGet({ key: tmpOssKey, expiresSeconds: 1800 });
+    const submitted = await withApiUsage(userId, () =>
+      submitDashScopeAsrTask({ fileUrl: signedGetUrl, language })
+    );
+    if (!submitted.ok) {
+      try {
+        const delUrl = await presignDelete({ key: tmpOssKey, expiresSeconds: 120 });
+        await fetch(delUrl, { method: "DELETE" });
+      } catch {
+        // best effort cleanup
+      }
+      return NextResponse.json(
+        {
+          error: submitted.error,
+          ...(submitted.detail ? { detail: submitted.detail } : {}),
+        },
+        { status: submitted.status }
+      );
+    }
+    return NextResponse.json({
+      taskId: submitted.taskId,
+      model: submitted.model,
+      tmpOssKey,
+    });
+  }
+
+  if (body.action === "poll-asr") {
+    const tmpOssKey = typeof body.tmpOssKey === "string" ? body.tmpOssKey.trim() : "";
+    const taskId = typeof body.taskId === "string" ? body.taskId.trim() : "";
+    const model = typeof body.model === "string" ? body.model.trim() : "qwen3-asr-flash-filetrans";
+    if (!taskId || !tmpOssKey.startsWith(`tmp-asr/${userId}/`)) {
+      return NextResponse.json({ error: "invalid_poll_params" }, { status: 400 });
+    }
+    const language = normalizeLanguage(typeof body.language === "string" ? body.language : "es");
+    const rawDur = typeof body.durationSec === "number" ? body.durationSec : Number(body.durationSec);
+    const estDurationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : 60;
+
+    const polled = await pollDashScopeAsrTaskOnce({ taskId, model });
+    if (polled.status === "running") {
+      return NextResponse.json({ status: "running", taskId, model });
+    }
+
+    if (polled.status === "failed") {
+      if (model !== "fun-asr") {
+        const signedGetUrl = await presignGet({ key: tmpOssKey, expiresSeconds: 1800 });
+        const fallback = await withApiUsage(userId, () =>
+          submitDashScopeAsrTask({ fileUrl: signedGetUrl, language, model: "fun-asr" })
+        );
+        if (fallback.ok) {
+          return NextResponse.json({
+            status: "running",
+            taskId: fallback.taskId,
+            model: fallback.model,
+          });
+        }
+      }
+      try {
+        const delUrl = await presignDelete({ key: tmpOssKey, expiresSeconds: 120 });
+        await fetch(delUrl, { method: "DELETE" });
+      } catch {
+        // best effort cleanup
+      }
+      return NextResponse.json(
+        { error: polled.error, ...(polled.detail ? { detail: polled.detail } : {}) },
+        { status: polled.code }
+      );
+    }
+
+    // Succeeded: clean up temp OSS file immediately & charge credits
+    try {
+      const delUrl = await presignDelete({ key: tmpOssKey, expiresSeconds: 120 });
+      await fetch(delUrl, { method: "DELETE" });
+    } catch {
+      // best effort cleanup
+    }
+
+    if (polled.cues.length === 0) {
+      return NextResponse.json({ error: "empty_transcript" }, { status: 502 });
+    }
+
+    const finalDurationSec = polled.durationSec > 0 ? polled.durationSec : estDurationSec;
+    const actualCostMinor = calculateAudioSubtitleCostMinor(finalDurationSec);
+    const spend = await spendCredits(
+      userId,
+      actualCostMinor,
+      "audio_subtitle",
+      `local:${tmpOssKey.slice(-16)}`
+    );
+
+    return NextResponse.json({
+      status: "succeeded",
+      cues: polled.cues,
+      durationSec: finalDurationSec,
+      chargedCredits: spend.ok ? toDisplay(actualCostMinor) : 0,
+      ...(spend.ok ? { balanceDisplay: toDisplay(spend.balanceMinor) } : {}),
+    });
+  }
+
+  if (body.action === "translate-cues") {
+    const rawTexts = Array.isArray(body.texts) ? body.texts : [];
+    const texts = rawTexts
+      .slice(0, 60)
+      .map((item) => (typeof item === "string" ? item.trim().slice(0, 500) : ""));
+    if (texts.length === 0) {
+      return NextResponse.json({ translations: [] });
+    }
+    const language = normalizeLanguage(typeof body.language === "string" ? body.language : "es");
+    const translations = await withApiUsage(userId, () =>
+      translateCueTextsBatch(texts, language)
+    );
+    return NextResponse.json({ translations });
   }
 
   return NextResponse.json({ error: "unsupported_action" }, { status: 400 });

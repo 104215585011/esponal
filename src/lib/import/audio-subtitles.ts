@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-03 17:18
+// Timestamp: 2026-12-03 18:35
 import { meteredFetch } from "@/lib/api-usage";
 import { normalizeLanguage } from "@/lib/languages";
 import { parseId3v2Size } from "@/lib/podcast-transcript";
@@ -160,6 +160,175 @@ export async function attachChineseTranslationsToCues(
   await Promise.all(workers);
 
   return result;
+}
+
+export async function translateCueTextsBatch(
+  texts: string[],
+  language: string
+): Promise<string[]> {
+  if (texts.length === 0) return [];
+  const llm = await translateBatchWithLlm(texts, language);
+  if (llm && llm.length === texts.length) {
+    return llm;
+  }
+  const out = new Array<string>(texts.length).fill("");
+  const limit = Math.min(texts.length, 30);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(4, limit) }, async () => {
+    while (cursor < limit) {
+      const i = cursor;
+      cursor += 1;
+      try {
+        const tr = await translateTextToZh(texts[i] ?? "", language);
+        if (tr?.translation) out[i] = tr.translation;
+      } catch {
+        // leave empty
+      }
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+export async function submitDashScopeAsrTask(input: {
+  fileUrl: string;
+  language: string;
+  model?: string;
+}): Promise<
+  | { ok: true; taskId: string; model: string }
+  | { ok: false; status: number; error: string; detail?: string }
+> {
+  const apiKey = process.env.DASHSCOPE_API_KEY?.trim();
+  if (!isConfiguredSecret(apiKey) || !apiKey) {
+    return { ok: false, status: 503, error: "subtitle_ai_unconfigured" };
+  }
+  const model = input.model?.trim() || FILETRANS_MODEL;
+  const lang = normalizeLanguage(input.language);
+  const isQwenFiletrans = model.startsWith("qwen");
+  const body = isQwenFiletrans
+    ? {
+        model,
+        input: { file_url: input.fileUrl },
+        parameters: {
+          enable_itn: false,
+          enable_words: true,
+          language: lang
+        }
+      }
+    : {
+        model,
+        input: { file_urls: [input.fileUrl] },
+        parameters: {
+          language_hints: [lang]
+        }
+      };
+
+  let submitRes: Response;
+  try {
+    submitRes = await meteredFetch(
+      { provider: "dashscope", feature: "import_audio_asr", unit: "calls", units: 1 },
+      DASHSCOPE_ASR_URL,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "X-DashScope-Async": "enable"
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(12_000)
+      }
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      status: 504,
+      error: "asr_submit_timeout",
+      detail: err instanceof Error ? err.message : "timeout"
+    };
+  }
+
+  const submitData = (await submitRes.json().catch(() => ({}))) as {
+    output?: { task_id?: string };
+    message?: string;
+    code?: string;
+  };
+  const taskId = submitData.output?.task_id;
+  if (!submitRes.ok || !taskId) {
+    return {
+      ok: false,
+      status: 502,
+      error: "asr_submit_failed",
+      detail: submitData.message || submitData.code || String(submitRes.status)
+    };
+  }
+  return { ok: true, taskId, model };
+}
+
+export async function pollDashScopeAsrTaskOnce(input: {
+  taskId: string;
+  model: string;
+}): Promise<
+  | { status: "running" }
+  | { status: "succeeded"; cues: AudioTranscriptCue[]; durationSec: number; model: string }
+  | { status: "failed"; code: number; error: string; detail?: string }
+> {
+  const apiKey = process.env.DASHSCOPE_API_KEY?.trim();
+  if (!isConfiguredSecret(apiKey) || !apiKey) {
+    return { status: "failed", code: 503, error: "subtitle_ai_unconfigured" };
+  }
+
+  let pollRes: Response;
+  try {
+    pollRes = await fetch(`${DASHSCOPE_TASKS_URL}/${encodeURIComponent(input.taskId)}`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000)
+    });
+  } catch {
+    return { status: "running" };
+  }
+
+  const pollData = (await pollRes.json().catch(() => ({}))) as {
+    output?: {
+      task_status?: string;
+      message?: string;
+      result?: { transcription_url?: string };
+      results?: Array<{ transcription_url?: string; subtask_status?: string; message?: string }>;
+    };
+  };
+  const taskStatus = pollData.output?.task_status;
+  if (taskStatus === "FAILED") {
+    const reason =
+      pollData.output?.message ||
+      pollData.output?.results?.[0]?.message ||
+      "asr_task_failed";
+    return { status: "failed", code: 502, error: "asr_task_failed", detail: reason.slice(0, 160) };
+  }
+  if (taskStatus === "SUCCEEDED") {
+    const transcriptionUrl =
+      pollData.output?.result?.transcription_url ||
+      pollData.output?.results?.[0]?.transcription_url;
+    if (!transcriptionUrl) {
+      return { status: "failed", code: 502, error: "asr_missing_result_url" };
+    }
+    const txRes = await fetch(transcriptionUrl, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000)
+    });
+    if (!txRes.ok) {
+      return { status: "failed", code: 502, error: "asr_result_fetch_failed" };
+    }
+    const txJson = await txRes.json();
+    const parsed = parseDashScopeAsrTranscriptJson(txJson);
+    return {
+      status: "succeeded",
+      cues: parsed.cues,
+      durationSec: parsed.durationSec,
+      model: input.model
+    };
+  }
+  return { status: "running" };
 }
 
 async function runDashScopeFiletransJob(input: {

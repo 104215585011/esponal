@@ -51,7 +51,11 @@ type AudioIntensivePlayerProps = {
   onSaveLocalProgress?: (sec: number, dur?: number) => void;
   onSaveLocalTranscript?: (cues: AudioTranscriptCue[], durationSec?: number) => void;
   onGenerateLocalAiSubtitles?: (
-    force: boolean
+    force: boolean,
+    callbacks?: {
+      onProgress?: (text: string) => void;
+      onPartialCues?: (cues: AudioTranscriptCue[]) => void;
+    }
   ) => Promise<{
     cues?: AudioTranscriptCue[];
     durationSec?: number;
@@ -368,8 +372,11 @@ export function AudioIntensivePlayer({
 
       try {
         if (onGenerateLocalAiSubtitles) {
-          setGenProgressText("正在上传临时音频并进行高精度语音识别（不占云端空间）…");
-          const localRes = await onGenerateLocalAiSubtitles(force);
+          setGenProgressText("正在准备上传本地音频（不占云端空间）…");
+          const localRes = await onGenerateLocalAiSubtitles(force, {
+            onProgress: (text) => setGenProgressText(text),
+            onPartialCues: (partial) => setCues(partial),
+          });
           if (localRes.error) {
             setGenError(localRes.error);
           } else if (Array.isArray(localRes.cues) && localRes.cues.length > 0) {
