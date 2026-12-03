@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-01 20:38
+// Timestamp: 2026-12-03 18:16
 "use client";
 
 import Link from "next/link";
@@ -59,6 +59,8 @@ export function AdminDashboard() {
   const [usage, setUsage] = useState<Usage | null>(null);
   const [users, setUsers] = useState<UserRow[]>([]);
   const [storageTotals, setStorageTotals] = useState<StorageTotals | null>(null);
+  const [ossTesting, setOssTesting] = useState(false);
+  const [ossReport, setOssReport] = useState<string | null>(null);
   const [actions, setActions] = useState<Audit[]>([]);
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
@@ -96,6 +98,69 @@ export function AdminDashboard() {
       setBusy(false);
     }
   }, [busy]);
+
+  const testOss = useCallback(async () => {
+    if (ossTesting) return;
+    setOssTesting(true);
+    setOssReport("正在测试服务端与浏览器直传 OSS…");
+    try {
+      const res = await fetch("/api/admin/storage-test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        diagnostics?: {
+          provider: string;
+          targetHost: string | null;
+          rawRegionHadInternal?: boolean;
+        };
+        serverPut?: { ok: boolean; status: number; ms: number; error?: string };
+        serverGet?: { ok: boolean; status: number; ms: number; error?: string };
+        browserTestUrl?: string;
+        browserTestKey?: string;
+        browserTestContentType?: string;
+      };
+      if (!res.ok || data.error) {
+        setOssReport(`检测失败：${data.error || `HTTP ${res.status}`}`);
+        return;
+      }
+      const lines = [
+        `对象存储：${data.diagnostics?.provider ?? "unknown"} · 目标域名：${data.diagnostics?.targetHost ?? "无"}${data.diagnostics?.rawRegionHadInternal ? "（已自动修正 -internal 内网后缀）" : ""}`,
+        `服务端 PUT：${data.serverPut?.ok ? `✅ 200 (${data.serverPut.ms}ms)` : `❌ HTTP ${data.serverPut?.status ?? 0} ${data.serverPut?.error ?? ""}`}`,
+        `服务端 GET：${data.serverGet?.ok ? `✅ 200 (${data.serverGet.ms}ms)` : `❌ HTTP ${data.serverGet?.status ?? 0} ${data.serverGet?.error ?? ""}`}`
+      ];
+      if (data.browserTestUrl && data.browserTestKey) {
+        const t0 = Date.now();
+        try {
+          const putRes = await fetch(data.browserTestUrl, {
+            method: "PUT",
+            headers: { "Content-Type": data.browserTestContentType || "text/plain" },
+            body: "browser-cors-ok"
+          });
+          lines.push(
+            `浏览器直传 PUT (CORS)：${putRes.ok ? `✅ ${putRes.status} (${Date.now() - t0}ms)` : `❌ HTTP ${putRes.status}`}`
+          );
+          if (putRes.ok) {
+            void fetch("/api/admin/storage-test", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "cleanup", key: data.browserTestKey })
+            });
+          }
+        } catch {
+          lines.push("浏览器直传 PUT (CORS)：❌ 被浏览器拦截或网络超时（请到 OSS 控制台 → 数据安全 → 跨域设置 CORS 放行 PUT）");
+        }
+      }
+      setOssReport(lines.join("\n"));
+    } catch (err) {
+      setOssReport(`检测异常：${err instanceof Error ? err.message : "请求失败"}`);
+    } finally {
+      setOssTesting(false);
+    }
+  }, [ossTesting]);
 
   const user = users.find((item) => item.id === selected);
   return (
@@ -149,9 +214,26 @@ export function AdminDashboard() {
         </>}
         {view === "users" && <>
           {storageTotals && (
-            <p className="mb-4 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-sm text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
-              全站云端文件总占用：<strong>{formatStorageBytes(storageTotals.totalBytes)}</strong>（共 <strong>{storageTotals.totalFiles}</strong> 个云端文件）
-            </p>
+            <div className="mb-4 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-sm text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p>
+                  全站云端文件总占用：<strong>{formatStorageBytes(storageTotals.totalBytes)}</strong>（共 <strong>{storageTotals.totalFiles}</strong> 个云端文件）
+                </p>
+                <button
+                  type="button"
+                  disabled={ossTesting}
+                  onClick={() => void testOss()}
+                  className={secondary}
+                >
+                  {ossTesting ? "测试中…" : "一键测试 OSS 连通性"}
+                </button>
+              </div>
+              {ossReport && (
+                <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-zinc-50 p-2.5 text-xs leading-relaxed text-zinc-700 dark:bg-zinc-950 dark:text-zinc-300">
+                  {ossReport}
+                </pre>
+              )}
+            </div>
           )}
           <form className="flex max-w-lg gap-2" onSubmit={(e) => { e.preventDefault(); setSelected(""); setQuery(search); setRefresh((value) => value + 1); }}>
             <input className={field} type="search" aria-label="邮箱或姓名" placeholder="邮箱或姓名" value={search} onChange={(e) => setSearch(e.target.value)} />

@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-01 15:20
+// Timestamp: 2026-12-03 18:16
 import { createHash, createHmac } from "node:crypto";
 
 type PresignInput = {
@@ -28,18 +28,28 @@ function readRequiredEnv(name: string) {
   return value;
 }
 
+function normalizeAliyunOssBucket(rawBucket: string): string {
+  return rawBucket
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\.oss-[a-z0-9-]+\.aliyuncs\.com.*$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+}
+
 function normalizeAliyunOssRegion(rawRegion: string): string {
   const cleaned = rawRegion
     .trim()
     .replace(/^https?:\/\//i, "")
     .replace(/\.aliyuncs\.com.*$/i, "")
+    .replace(/^.*\.(oss-[a-z0-9-]+)$/i, "$1")
+    .replace(/-internal$/i, "")
     .replace(/^\/+|\/+$/g, "");
   if (!cleaned) return "";
   return cleaned.startsWith("oss-") ? cleaned : `oss-${cleaned}`;
 }
 
 function getAliyunOssConfig(): AliyunOssConfig | null {
-  const bucket = process.env.OSS_BUCKET?.trim() ?? "";
+  const bucket = normalizeAliyunOssBucket(process.env.OSS_BUCKET ?? "");
   const rawRegion = process.env.OSS_REGION?.trim() ?? "";
   const accessKeyId = process.env.OSS_ACCESS_KEY_ID?.trim() ?? "";
   const accessKeySecret = process.env.OSS_ACCESS_KEY_SECRET?.trim() ?? "";
@@ -58,6 +68,42 @@ function getAliyunOssConfig(): AliyunOssConfig | null {
     customDomain,
     accessKeyId,
     accessKeySecret,
+  };
+}
+
+export function getStoragePublicDiagnostics() {
+  const oss = getAliyunOssConfig();
+  if (oss) {
+    return {
+      provider: "aliyun-oss" as const,
+      bucket: oss.bucket,
+      regionHost: oss.regionHost,
+      targetHost: oss.customDomain || `${oss.bucket}.${oss.regionHost}.aliyuncs.com`,
+      rawRegionHadInternal: /-internal/i.test(process.env.OSS_REGION ?? ""),
+    };
+  }
+  if (
+    process.env.COS_SECRET_ID?.trim() &&
+    process.env.COS_SECRET_KEY?.trim() &&
+    process.env.COS_BUCKET?.trim() &&
+    process.env.COS_REGION?.trim()
+  ) {
+    const bucket = process.env.COS_BUCKET.trim();
+    const region = process.env.COS_REGION.trim();
+    return {
+      provider: "tencent-cos" as const,
+      bucket,
+      regionHost: region,
+      targetHost: `${bucket}.cos.${region}.myqcloud.com`,
+      rawRegionHadInternal: false,
+    };
+  }
+  return {
+    provider: "none" as const,
+    bucket: null,
+    regionHost: null,
+    targetHost: null,
+    rawRegionHadInternal: false,
   };
 }
 
