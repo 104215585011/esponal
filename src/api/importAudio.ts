@@ -1,5 +1,5 @@
-// Timestamp: 2026-12-02 04:50
-import { Directory, File, Paths } from "expo-file-system";
+// Timestamp: 2026-12-03 17:19
+import { Directory, File, Paths, UploadType } from "expo-file-system";
 import { API_BASE, ApiError, apiFetch, tokenStore } from "@/api/client";
 import type { LocalLibraryItem } from "@/lib/localLibrary";
 import type { LearningLanguage } from "@/lib/preferences";
@@ -56,6 +56,45 @@ export type ImportedAudioDetailResponse = {
 
 const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".wav", ".ogg", ".aac", ".webm"];
 const MAX_PROXY_FALLBACK_BYTES = 4 * 1024 * 1024;
+
+function extractOssErrorCode(body?: string | null): string {
+  if (!body) return "";
+  const code = /<Code>([^<]+)<\/Code>/i.exec(body)?.[1]?.trim();
+  return code ? ` ${code}` : "";
+}
+
+/**
+ * 使用 expo-file-system 原生流式 BINARY PUT 上传本机文件到预签名 OSS URL：
+ * 彻底规避 React Native fetch(file://).blob() 在 Android OkHttp 下改写 Content-Type 导致 OSS 403 与内存峰值问题。
+ */
+async function putLocalFileToPresignedUrl(
+  fileUri: string,
+  uploadUrl: string,
+  contentType: string
+): Promise<{ ok: boolean; status: number; detail: string }> {
+  try {
+    const fileObj = new File(fileUri);
+    if (!fileObj.exists) {
+      return { ok: false, status: 0, detail: "本机原文件缺失" };
+    }
+    const res = await fileObj.upload(uploadUrl, {
+      httpMethod: "PUT",
+      uploadType: UploadType.BINARY_CONTENT,
+      headers: {
+        "Content-Type": contentType
+      }
+    });
+    const ok = res.status >= 200 && res.status < 300;
+    return {
+      ok,
+      status: res.status,
+      detail: ok ? "" : `OSS ${res.status}${extractOssErrorCode(res.body)}`
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "network";
+    return { ok: false, status: 0, detail: msg };
+  }
+}
 
 export function isSupportedAudioAsset(name: string, mimeType?: string | null): boolean {
   const lowerName = (name || "").trim().toLowerCase();
@@ -150,30 +189,17 @@ export async function uploadAudioFileToCos(input: {
     throw err;
   }
 
-  // Read local file URI as Blob and PUT directly to signed COS URL
-  let putOk = false;
-  let putStatus = 0;
-  try {
-    const localBlob = await (await fetch(input.uri)).blob();
-    const putRes = await fetch(presign.uploadUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": presign.contentType || contentType
-      },
-      body: localBlob
-    });
-    putOk = putRes.ok;
-    putStatus = putRes.status;
-  } catch {
-    putOk = false;
-    putStatus = 0;
-  }
+  const put = await putLocalFileToPresignedUrl(
+    input.uri,
+    presign.uploadUrl,
+    presign.contentType || contentType
+  );
 
-  if (!putOk) {
+  if (!put.ok) {
     if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
       return tryProxyFallback();
     }
-    throw new Error(`上传音频失败 (${putStatus || "network"})`);
+    throw new Error(`上传音频失败 (${put.detail || put.status || "network"})`);
   }
 
   const created = await apiFetch<{ document: ImportedAudioDoc }>("/api/import/document", {
@@ -365,29 +391,17 @@ export async function uploadLocalItemToCloud(item: LocalLibraryItem): Promise<Im
     throw err;
   }
 
-  let putOk = false;
-  let putStatus = 0;
-  try {
-    const localBlob = await (await fetch(item.localUri)).blob();
-    const putRes = await fetch(presign.uploadUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": presign.contentType || item.mimeType
-      },
-      body: localBlob
-    });
-    putOk = putRes.ok;
-    putStatus = putRes.status;
-  } catch {
-    putOk = false;
-    putStatus = 0;
-  }
+  const put = await putLocalFileToPresignedUrl(
+    item.localUri,
+    presign.uploadUrl,
+    presign.contentType || item.mimeType
+  );
 
-  if (!putOk) {
+  if (!put.ok) {
     if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
       return tryProxyFallback();
     }
-    throw new Error(`上传云端失败 (${putStatus || "network"})`);
+    throw new Error(`上传云端失败 (${put.detail || put.status || "network"})`);
   }
 
   const created = await apiFetch<{ document: ImportedAudioDoc }>("/api/import/document", {
@@ -423,9 +437,11 @@ export async function generateLocalAudioSubtitles(
   const sizeBytes =
     typeof fileObj.size === "number" && fileObj.size > 0 ? fileObj.size : item.sizeBytes;
 
-  // Step 1: Try temporary OSS presign -> direct PUT -> DashScope full-track ASR
+  // Step 1: Request temporary OSS presign
+  let presign: { uploadUrl: string; tmpOssKey: string; contentType: string } | null = null;
+  let uploadFailureDetail = "";
   try {
-    const presign = await apiFetch<{
+    presign = await apiFetch<{
       uploadUrl: string;
       tmpOssKey: string;
       contentType: string;
@@ -438,15 +454,23 @@ export async function generateLocalAudioSubtitles(
         sizeBytes
       })
     });
+  } catch (err) {
+    if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+      throw err;
+    }
+    uploadFailureDetail = err instanceof Error ? err.message : "获取签名失败";
+  }
 
-    const localBlob = await (await fetch(item.localUri)).blob();
-    const putRes = await fetch(presign.uploadUrl, {
-      method: "PUT",
-      headers: { "Content-Type": presign.contentType || item.mimeType },
-      body: localBlob
-    });
+  // Step 2: Stream-upload directly to OSS via native File.upload (exact Content-Type, zero Blob overhead)
+  if (presign) {
+    const put = await putLocalFileToPresignedUrl(
+      item.localUri,
+      presign.uploadUrl,
+      presign.contentType || item.mimeType
+    );
 
-    if (putRes.ok) {
+    if (put.ok) {
+      // Step 3: Full-track DashScope ASR + translation (do NOT mask ASR errors as upload failure!)
       return await apiFetch<{ cues: AudioCue[]; durationSec?: number; chargedCredits?: number }>(
         "/api/import/local-subtitles",
         {
@@ -460,11 +484,7 @@ export async function generateLocalAudioSubtitles(
         }
       );
     }
-  } catch (err) {
-    if (err instanceof ApiError && (err.status === 401 || err.status === 402 || err.status === 429 || err.status === 503)) {
-      throw err;
-    }
-    // Fall through to FormData fallback if <= 4MB
+    uploadFailureDetail = put.detail || `HTTP ${put.status || "network"}`;
   }
 
   if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
@@ -487,7 +507,11 @@ export async function generateLocalAudioSubtitles(
     );
   }
 
-  throw new Error("临时上传音频失败，请检查网络连接后重试");
+  throw new Error(
+    uploadFailureDetail
+      ? `临时上传音频失败（${uploadFailureDetail}），请重试`
+      : "临时上传音频失败，请检查网络连接后重试"
+  );
 }
 
 /**
@@ -525,14 +549,13 @@ export async function parseLocalDocumentViaServer<T>(item: LocalLibraryItem): Pr
     })
   });
 
-  const localBlob = await (await fetch(item.localUri)).blob();
-  const putRes = await fetch(presign.uploadUrl, {
-    method: "PUT",
-    headers: { "Content-Type": presign.contentType || item.mimeType },
-    body: localBlob
-  });
-  if (!putRes.ok) {
-    throw new Error(`解析临时上传失败 (${putRes.status})`);
+  const put = await putLocalFileToPresignedUrl(
+    item.localUri,
+    presign.uploadUrl,
+    presign.contentType || item.mimeType
+  );
+  if (!put.ok) {
+    throw new Error(`解析临时上传失败 (${put.detail || put.status || "network"})`);
   }
 
   return await apiFetch<T>("/api/import/parse-local", {
