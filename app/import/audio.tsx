@@ -471,11 +471,22 @@ export default function ImportedAudioPlayerScreen() {
             setGenError("本机音频未就绪，请返回重试。");
             return;
           }
-          setGenProgress("正在临时上传音频并高精度识别（不占云端空间）…");
-          const res = await generateLocalAudioSubtitles(localItem, totalSec || undefined);
+          setGenProgress("正在准备上传本地音频（不占云端空间）…");
+          const uid = localUserIdRef.current || user?.id || "";
+          const res = await generateLocalAudioSubtitles(localItem, totalSec || undefined, {
+            onProgress: (text) => setGenProgress(text),
+            onPartialCues: (partial) => {
+              setCues(partial);
+              if (uid && partial.length > 0) {
+                void updateLocalLibraryItem(uid, id, {
+                  transcript: partial,
+                  unitCount: partial.length
+                });
+              }
+            }
+          });
           if (Array.isArray(res.cues) && res.cues.length > 0) {
             setCues(res.cues);
-            const uid = localUserIdRef.current || user?.id || "";
             if (uid) {
               await updateLocalLibraryItem(uid, id, {
                 transcript: res.cues,

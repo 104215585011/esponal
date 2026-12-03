@@ -1,5 +1,5 @@
-// Timestamp: 2026-12-03 17:19
-import { Directory, File, Paths, UploadType } from "expo-file-system";
+// Timestamp: 2026-12-03 18:38
+import { Directory, File, FileMode, Paths, UploadType } from "expo-file-system";
 import { API_BASE, ApiError, apiFetch, tokenStore } from "@/api/client";
 import type { LocalLibraryItem } from "@/lib/localLibrary";
 import type { LearningLanguage } from "@/lib/preferences";
@@ -56,11 +56,193 @@ export type ImportedAudioDetailResponse = {
 
 const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".wav", ".ogg", ".aac", ".webm"];
 const MAX_PROXY_FALLBACK_BYTES = 4 * 1024 * 1024;
+const MULTIPART_THRESHOLD_BYTES = 3 * 1024 * 1024;
 
 function extractOssErrorCode(body?: string | null): string {
   if (!body) return "";
   const code = /<Code>([^<]+)<\/Code>/i.exec(body)?.[1]?.trim();
   return code ? ` ${code}` : "";
+}
+
+function extractHeaderCaseInsensitive(
+  headers: Record<string, string> | undefined,
+  name: string
+): string {
+  if (!headers) return "";
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower && typeof v === "string") {
+      return v.trim();
+    }
+  }
+  return "";
+}
+
+/**
+ * 阿里云 OSS 原生分片并发上传（≥3MB 自动启用）：
+ * - 按 1.5MB 切片（单句柄顺序切片，内存峰值仅 1.5MB），3 路并发直传 OSS，单片超时自动重试 3 次；
+ * - 彻底规避 5G 单连接 60s 超时与大文件断传重来问题。
+ */
+async function uploadLocalFileMultipartToOss(input: {
+  fileUri: string;
+  sizeBytes: number;
+  scope: "cloud" | "tmp-asr";
+  kind: "audio" | "pdf" | "epub";
+  filename: string;
+  mimeType: string;
+  onProgress?: (text: string, ratio: number) => void;
+}): Promise<{ ossKey: string; contentType: string }> {
+  const fileObj = new File(input.fileUri);
+  if (!fileObj.exists) {
+    throw new Error("本机原文件缺失，无法上传");
+  }
+
+  input.onProgress?.("正在初始化分片上传…", 0.02);
+  const init = await apiFetch<{
+    ossKey: string;
+    uploadId: string;
+    contentType: string;
+    partSize: number;
+    partContentType: string;
+    partUrls: Array<{ partNumber: number; url: string }>;
+  }>("/api/import/multipart", {
+    method: "POST",
+    body: JSON.stringify({
+      action: "init",
+      scope: input.scope,
+      kind: input.kind,
+      filename: input.filename,
+      mimeType: input.mimeType,
+      sizeBytes: input.sizeBytes
+    })
+  });
+
+  const partsDir = new Directory(Paths.cache, "oss-parts");
+  if (!partsDir.exists) {
+    partsDir.create({ intermediates: true });
+  }
+
+  const totalParts = init.partUrls.length;
+  const completedParts: Array<{ partNumber: number; etag: string }> = [];
+  const tempPartFiles: File[] = [];
+  let doneCount = 0;
+
+  const slicePrefix = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const partTasks: Array<{ partNumber: number; url: string; tempFile: File }> = [];
+  const handle = fileObj.open(FileMode.ReadOnly);
+  try {
+    for (const part of init.partUrls) {
+      const start = (part.partNumber - 1) * init.partSize;
+      const len = Math.min(init.partSize, Math.max(0, input.sizeBytes - start));
+      if (len <= 0) break;
+      handle.offset = start;
+      const chunkBytes = await handle.readBytes(len);
+      const partFile = new File(partsDir, `${slicePrefix}_${part.partNumber}.bin`);
+      partFile.create({ overwrite: true });
+      await partFile.write(chunkBytes);
+      tempPartFiles.push(partFile);
+      partTasks.push({ partNumber: part.partNumber, url: part.url, tempFile: partFile });
+    }
+  } finally {
+    try {
+      handle.close();
+    } catch {
+      // ignore close error
+    }
+  }
+
+  const cleanupTempParts = () => {
+    for (const tf of tempPartFiles) {
+      try {
+        if (tf.exists) tf.delete();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  let cursor = 0;
+  let aborted = false;
+
+  const uploadOnePart = async (task: { partNumber: number; url: string; tempFile: File }) => {
+    let lastDetail = "";
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (aborted) return;
+      try {
+        const res = await task.tempFile.upload(task.url, {
+          httpMethod: "PUT",
+          uploadType: UploadType.BINARY_CONTENT,
+          headers: {
+            "Content-Type": init.partContentType || "application/octet-stream"
+          }
+        });
+        if (res.status >= 200 && res.status < 300) {
+          const etag = extractHeaderCaseInsensitive(res.headers, "etag");
+          if (!etag) {
+            throw new Error("OSS 未返回分片 ETag");
+          }
+          completedParts.push({ partNumber: task.partNumber, etag });
+          doneCount += 1;
+          const pct = Math.min(99, Math.round((doneCount / partTasks.length) * 100));
+          input.onProgress?.(
+            `正在分片上传 ${pct}% (${doneCount}/${partTasks.length} 片)…`,
+            doneCount / partTasks.length
+          );
+          try {
+            if (task.tempFile.exists) task.tempFile.delete();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        lastDetail = `OSS ${res.status}${extractOssErrorCode(res.body)}`;
+      } catch (err) {
+        lastDetail = err instanceof Error ? err.message : "network";
+      }
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 900 * attempt));
+      }
+    }
+    aborted = true;
+    throw new Error(`分片 ${task.partNumber}/${totalParts} 上传失败（${lastDetail || "timeout"}）`);
+  };
+
+  try {
+    const concurrency = Math.min(3, partTasks.length);
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (cursor < partTasks.length && !aborted) {
+        const idx = cursor;
+        cursor += 1;
+        await uploadOnePart(partTasks[idx]!);
+      }
+    });
+    await Promise.all(workers);
+
+    input.onProgress?.("正在合并分片…", 0.99);
+    await apiFetch("/api/import/multipart", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "complete",
+        ossKey: init.ossKey,
+        uploadId: init.uploadId,
+        parts: completedParts
+      })
+    });
+
+    return { ossKey: init.ossKey, contentType: init.contentType };
+  } catch (err) {
+    void apiFetch("/api/import/multipart", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "abort",
+        ossKey: init.ossKey,
+        uploadId: init.uploadId
+      })
+    }).catch(() => undefined);
+    throw err;
+  } finally {
+    cleanupTempParts();
+  }
 }
 
 /**
@@ -366,42 +548,60 @@ export async function uploadLocalItemToCloud(item: LocalLibraryItem): Promise<Im
     return fallback.document;
   };
 
-  let presign: { uploadUrl: string; ossKey: string; contentType: string };
-  try {
-    presign = await apiFetch<{
-      uploadUrl: string;
-      ossKey: string;
-      contentType: string;
-    }>("/api/import/presign", {
-      method: "POST",
-      body: JSON.stringify({
-        filename: item.filename,
-        kind: item.kind,
-        sizeBytes,
-        contentType: item.mimeType
-      })
+  let ossKey = "";
+  let finalContentType = item.mimeType;
+
+  if (sizeBytes >= MULTIPART_THRESHOLD_BYTES) {
+    const mp = await uploadLocalFileMultipartToOss({
+      fileUri: item.localUri,
+      sizeBytes,
+      scope: "cloud",
+      kind: item.kind,
+      filename: item.filename,
+      mimeType: item.mimeType
     });
-  } catch (err) {
-    if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+    ossKey = mp.ossKey;
+    finalContentType = mp.contentType || item.mimeType;
+  } else {
+    let presign: { uploadUrl: string; ossKey: string; contentType: string };
+    try {
+      presign = await apiFetch<{
+        uploadUrl: string;
+        ossKey: string;
+        contentType: string;
+      }>("/api/import/presign", {
+        method: "POST",
+        body: JSON.stringify({
+          filename: item.filename,
+          kind: item.kind,
+          sizeBytes,
+          contentType: item.mimeType
+        })
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        throw err;
+      }
+      if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+        return tryProxyFallback();
+      }
       throw err;
     }
-    if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
-      return tryProxyFallback();
-    }
-    throw err;
-  }
 
-  const put = await putLocalFileToPresignedUrl(
-    item.localUri,
-    presign.uploadUrl,
-    presign.contentType || item.mimeType
-  );
+    const put = await putLocalFileToPresignedUrl(
+      item.localUri,
+      presign.uploadUrl,
+      presign.contentType || item.mimeType
+    );
 
-  if (!put.ok) {
-    if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
-      return tryProxyFallback();
+    if (!put.ok) {
+      if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+        return tryProxyFallback();
+      }
+      throw new Error(`上传云端失败 (${put.detail || put.status || "network"})`);
     }
-    throw new Error(`上传云端失败 (${put.detail || put.status || "network"})`);
+    ossKey = presign.ossKey;
+    finalContentType = presign.contentType || item.mimeType;
   }
 
   const created = await apiFetch<{ document: ImportedAudioDoc }>("/api/import/document", {
@@ -409,11 +609,11 @@ export async function uploadLocalItemToCloud(item: LocalLibraryItem): Promise<Im
     body: JSON.stringify({
       title: item.title,
       kind: item.kind,
-      ossKey: presign.ossKey,
+      ossKey,
       sizeBytes,
       unitCount: item.unitCount,
       folder: item.folder ?? undefined,
-      mimeType: presign.contentType || item.mimeType,
+      mimeType: finalContentType,
       durationSec: item.durationSec ?? undefined,
       language: item.language,
       ...(item.lastPosition ? { lastPosition: item.lastPosition } : {}),
@@ -427,67 +627,197 @@ export async function uploadLocalItemToCloud(item: LocalLibraryItem): Promise<Im
 }
 
 /**
- * 为纯本地音频生成高精度 AI 双语字幕（走临时 tmp-asr/ OSS 通道，识别完成立即清理，不占云端空间）。
+ * 为纯本地音频生成高精度 AI 双语字幕：
+ * - ≥3MB 自动走 OSS 分片并发上传（1.5MB/片 × 3并发 + 自动重试），不占云端空间；
+ * - 识别走「异步提交 start-asr + 轮询 poll-asr」，彻底告别长音频 60s 接口超时，识别完即删临时音频；
+ * - 原文时间轴出炉后立即回调展示，再分批并行补齐中文双语翻译。
  */
 export async function generateLocalAudioSubtitles(
   item: LocalLibraryItem,
-  durationSec?: number
+  durationSec?: number,
+  options?: {
+    onProgress?: (text: string) => void;
+    onPartialCues?: (cues: AudioCue[]) => void;
+  }
 ): Promise<{ cues: AudioCue[]; durationSec?: number; chargedCredits?: number }> {
   const fileObj = new File(item.localUri);
   const sizeBytes =
     typeof fileObj.size === "number" && fileObj.size > 0 ? fileObj.size : item.sizeBytes;
+  const report = (text: string) => options?.onProgress?.(text);
 
-  // Step 1: Request temporary OSS presign
-  let presign: { uploadUrl: string; tmpOssKey: string; contentType: string } | null = null;
+  let tmpOssKey = "";
   let uploadFailureDetail = "";
-  try {
-    presign = await apiFetch<{
-      uploadUrl: string;
-      tmpOssKey: string;
-      contentType: string;
-    }>("/api/import/local-subtitles", {
-      method: "POST",
-      body: JSON.stringify({
-        action: "presign",
+
+  // Step 1A: >= 3MB uses chunked 3-way parallel OSS Multipart Upload with per-chunk retry
+  if (sizeBytes >= MULTIPART_THRESHOLD_BYTES) {
+    try {
+      const mp = await uploadLocalFileMultipartToOss({
+        fileUri: item.localUri,
+        sizeBytes,
+        scope: "tmp-asr",
+        kind: "audio",
         filename: item.filename,
         mimeType: item.mimeType,
-        sizeBytes
-      })
-    });
-  } catch (err) {
-    if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
-      throw err;
+        onProgress: (text) => report(text)
+      });
+      tmpOssKey = mp.ossKey;
+    } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        throw err;
+      }
+      uploadFailureDetail = err instanceof Error ? err.message : "分片上传失败";
     }
-    uploadFailureDetail = err instanceof Error ? err.message : "获取签名失败";
+  } else {
+    // Step 1B: < 3MB uses single native binary PUT
+    let presign: { uploadUrl: string; tmpOssKey: string; contentType: string } | null = null;
+    try {
+      report("正在上传临时音频（不占云端空间）…");
+      presign = await apiFetch<{
+        uploadUrl: string;
+        tmpOssKey: string;
+        contentType: string;
+      }>("/api/import/local-subtitles", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "presign",
+          filename: item.filename,
+          mimeType: item.mimeType,
+          sizeBytes
+        })
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        throw err;
+      }
+      uploadFailureDetail = err instanceof Error ? err.message : "获取签名失败";
+    }
+
+    if (presign) {
+      const put = await putLocalFileToPresignedUrl(
+        item.localUri,
+        presign.uploadUrl,
+        presign.contentType || item.mimeType
+      );
+      if (put.ok) {
+        tmpOssKey = presign.tmpOssKey;
+      } else {
+        uploadFailureDetail = put.detail || `HTTP ${put.status || "network"}`;
+      }
+    }
   }
 
-  // Step 2: Stream-upload directly to OSS via native File.upload (exact Content-Type, zero Blob overhead)
-  if (presign) {
-    const put = await putLocalFileToPresignedUrl(
-      item.localUri,
-      presign.uploadUrl,
-      presign.contentType || item.mimeType
+  // Step 2: Async submit + poll ASR + batched parallel translation (supports 5 min ~ 1+ hour audio!)
+  if (tmpOssKey) {
+    report("上传完成，正在提交高精度语音识别…");
+    const started = await apiFetch<{ taskId: string; model: string; tmpOssKey: string }>(
+      "/api/import/local-subtitles",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          action: "start-asr",
+          tmpOssKey,
+          language: item.language,
+          durationSec: durationSec || item.durationSec || undefined
+        })
+      }
     );
 
-    if (put.ok) {
-      // Step 3: Full-track DashScope ASR + translation (do NOT mask ASR errors as upload failure!)
-      return await apiFetch<{ cues: AudioCue[]; durationSec?: number; chargedCredits?: number }>(
-        "/api/import/local-subtitles",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            action: "transcribe",
-            tmpOssKey: presign.tmpOssKey,
-            language: item.language,
-            durationSec: durationSec || item.durationSec || undefined
-          })
-        }
-      );
+    let activeTaskId = started.taskId;
+    let activeModel = started.model;
+    let recognizedCues: AudioCue[] = [];
+    let finalDurationSec = durationSec || item.durationSec || undefined;
+    let chargedCredits = 0;
+
+    const pollDeadline = Date.now() + 240_000;
+    let tick = 0;
+    while (Date.now() < pollDeadline) {
+      await new Promise((r) => setTimeout(r, tick === 0 ? 1500 : 2200));
+      tick += 1;
+      report(`AI 正在高精度听写语音（已耗时 ${Math.round(tick * 2)} 秒）…`);
+      const polled = await apiFetch<{
+        status: "running" | "succeeded";
+        taskId?: string;
+        model?: string;
+        cues?: AudioCue[];
+        durationSec?: number;
+        chargedCredits?: number;
+      }>("/api/import/local-subtitles", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "poll-asr",
+          taskId: activeTaskId,
+          model: activeModel,
+          tmpOssKey,
+          language: item.language,
+          durationSec: durationSec || item.durationSec || undefined
+        })
+      });
+
+      if (polled.status === "succeeded" && Array.isArray(polled.cues)) {
+        recognizedCues = polled.cues;
+        finalDurationSec = polled.durationSec ?? finalDurationSec;
+        chargedCredits = polled.chargedCredits ?? 0;
+        break;
+      }
+      if (polled.taskId) activeTaskId = polled.taskId;
+      if (polled.model) activeModel = polled.model;
     }
-    uploadFailureDetail = put.detail || `HTTP ${put.status || "network"}`;
+
+    if (recognizedCues.length === 0) {
+      throw new Error("语音识别超时或未识别出有效语音，请重试");
+    }
+
+    // Immediately surface timestamped original transcript
+    const workingCues = recognizedCues.map((c) => ({ ...c }));
+    options?.onPartialCues?.(workingCues);
+
+    const BATCH_SIZE = 45;
+    const totalBatches = Math.ceil(workingCues.length / BATCH_SIZE);
+    let doneBatches = 0;
+    let batchCursor = 0;
+    report(`原文已就绪，正在补齐中文翻译 (0/${totalBatches})…`);
+
+    const workers = Array.from({ length: Math.min(3, totalBatches) }, async () => {
+      while (batchCursor < totalBatches) {
+        const current = batchCursor;
+        batchCursor += 1;
+        const offset = current * BATCH_SIZE;
+        const slice = workingCues.slice(offset, offset + BATCH_SIZE);
+        try {
+          const tr = await apiFetch<{ translations?: string[] }>("/api/import/local-subtitles", {
+            method: "POST",
+            body: JSON.stringify({
+              action: "translate-cues",
+              language: item.language,
+              texts: slice.map((c) => c.text)
+            })
+          });
+          if (Array.isArray(tr.translations)) {
+            for (let i = 0; i < slice.length; i += 1) {
+              const zh = tr.translations[i]?.trim();
+              if (zh) workingCues[offset + i].zh = zh;
+            }
+            options?.onPartialCues?.([...workingCues]);
+          }
+        } catch {
+          // keep partial translations
+        } finally {
+          doneBatches += 1;
+          report(`原文已就绪，正在补齐中文翻译 (${doneBatches}/${totalBatches})…`);
+        }
+      }
+    });
+    await Promise.all(workers);
+
+    return {
+      cues: workingCues,
+      durationSec: finalDurationSec,
+      chargedCredits
+    };
   }
 
   if (sizeBytes <= MAX_PROXY_FALLBACK_BYTES) {
+    report("正在通过备用通道识别小音频…");
     const form = new FormData();
     form.append("file", {
       uri: item.localUri,
