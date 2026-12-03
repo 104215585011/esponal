@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-01 15:20
+// Timestamp: 2026-12-03 20:30
 
 export type UploadImportKind = "epub" | "pdf" | "audio";
 
@@ -184,7 +184,7 @@ function putFileWithProgress(
     const request = new XMLHttpRequest();
     const stallMs =
       options?.stallTimeoutMs ??
-      (file.size <= PROXY_UPLOAD_MAX_FILE_BYTES ? 12_000 : 30_000);
+      (file.size <= PROXY_UPLOAD_MAX_FILE_BYTES ? 20_000 : 60_000);
     let stalled = false;
     let settled = false;
     let stallTimer: ReturnType<typeof setTimeout> | null = null;
@@ -212,7 +212,7 @@ function putFileWithProgress(
 
     request.open("PUT", uploadUrl);
     request.setRequestHeader("Content-Type", contentType);
-    request.timeout = file.size <= PROXY_UPLOAD_MAX_FILE_BYTES ? 25_000 : 120_000;
+    request.timeout = file.size <= PROXY_UPLOAD_MAX_FILE_BYTES ? 35_000 : 360_000;
     request.upload.onprogress = (event) => {
       resetStallTimer();
       if (!event.lengthComputable) return;
@@ -451,49 +451,164 @@ export async function uploadImportedDocument({
     });
   }
 
-  onStage?.("获取上传凭证…");
-  let presignResponse: Response;
-  try {
-    presignResponse = await fetchWithTimeout(
-      "/api/import/presign",
+  let ossKey = "";
+  let finalContentType = contentType;
+
+  // For >= 3MB files, prefer 256KB OSS Multipart Upload (3 concurrent + 3 retries per chunk)
+  if (file.size >= 3 * 1024 * 1024) {
+    onStage?.("初始化分片上传…");
+    const initRes = await fetchWithTimeout(
+      "/api/import/multipart",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          filename: file.name,
+          action: "init",
+          scope: "cloud",
           kind,
+          filename: file.name,
+          mimeType: contentType,
           sizeBytes: file.size,
-          contentType,
         }),
       },
       PRESIGN_TIMEOUT_MS,
       signal
-    );
-  } catch (err) {
-    if (err instanceof Error && err.message === "upload_aborted") throw err;
-    onCosFailed?.();
-    if (canFallbackToProxy) {
-      return uploadViaProxy(file, {
-        title,
-        folder,
-        durationSec: resolvedDurationSec,
-        language,
-        onProgress,
-        onStage,
-        signal,
-      });
+    ).catch(() => null);
+
+    if (initRes && initRes.status === 401) {
+      throw new Error("unauthorized");
     }
-    throw err;
+    if (initRes && initRes.status >= 400 && initRes.status < 500) {
+      const errBody = (await initRes.json().catch(() => ({}))) as { message?: string; error?: string };
+      throw new Error(errBody.message ?? errBody.error ?? `multipart_init_failed:${initRes.status}`);
+    }
+
+    if (initRes?.ok) {
+      const init = (await initRes.json()) as {
+        ossKey: string;
+        uploadId: string;
+        contentType: string;
+        partSize: number;
+        partContentType: string;
+        partUrls: Array<{ partNumber: number; url: string }>;
+      };
+      const totalParts = init.partUrls.length;
+      const completedParts: Array<{ partNumber: number; etag: string }> = [];
+      let doneCount = 0;
+      let cursor = 0;
+      let aborted = false;
+
+      const uploadOnePart = async (part: { partNumber: number; url: string }) => {
+        const start = (part.partNumber - 1) * init.partSize;
+        const end = Math.min(file.size, start + init.partSize);
+        const slice = file.slice(start, end);
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          if (signal?.aborted) throw new Error("upload_aborted");
+          try {
+            const putRes = await fetchWithTimeout(
+              part.url,
+              {
+                method: "PUT",
+                headers: { "Content-Type": init.partContentType || "application/octet-stream" },
+                body: slice,
+              },
+              60_000,
+              signal
+            );
+            if (!putRes.ok) {
+              if (attempt === 3) throw new CosUploadError(putRes.status, "");
+              continue;
+            }
+            const etag = putRes.headers.get("etag")?.trim();
+            if (!etag) {
+              throw new Error("NO_ETAG_EXPOSED");
+            }
+            completedParts.push({ partNumber: part.partNumber, etag });
+            doneCount += 1;
+            const pct = Math.min(99, Math.round((doneCount / totalParts) * 100));
+            onProgress?.(pct);
+            onStage?.(`分片上传 ${pct}% (${doneCount}/${totalParts})`);
+            return;
+          } catch (err) {
+            if (err instanceof Error && (err.message === "upload_aborted" || err.message === "NO_ETAG_EXPOSED")) {
+              throw err;
+            }
+            if (attempt === 3) throw err;
+            await new Promise((r) => setTimeout(r, 800 * attempt));
+          }
+        }
+      };
+
+      try {
+        const workers = Array.from({ length: Math.min(3, totalParts) }, async () => {
+          while (cursor < totalParts && !aborted) {
+            const idx = cursor;
+            cursor += 1;
+            await uploadOnePart(init.partUrls[idx]!);
+          }
+        });
+        await Promise.all(workers);
+
+        onStage?.("合并分片…");
+        const compRes = await fetchWithTimeout(
+          "/api/import/multipart",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "complete",
+              ossKey: init.ossKey,
+              uploadId: init.uploadId,
+              parts: completedParts,
+            }),
+          },
+          DOCUMENT_TIMEOUT_MS,
+          signal
+        );
+        if (!compRes.ok) {
+          throw new Error(`multipart_complete_failed:${compRes.status}`);
+        }
+        ossKey = init.ossKey;
+        finalContentType = init.contentType || contentType;
+        onProgress?.(100);
+      } catch (err) {
+        aborted = true;
+        void fetch("/api/import/multipart", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "abort",
+            ossKey: init.ossKey,
+            uploadId: init.uploadId,
+          }),
+        }).catch(() => undefined);
+        if (err instanceof Error && err.message === "upload_aborted") throw err;
+        // If CORS doesn't expose ETag or multipart errored, fall through to single PUT
+      }
+    }
   }
 
-  const presignPayload = (await presignResponse.json().catch(() => ({}))) as Partial<PresignResponse>;
-
-  if (presignResponse.status === 401) {
-    throw new Error("unauthorized");
-  }
-
-  if (!presignResponse.ok || !presignPayload.uploadUrl || !presignPayload.ossKey) {
-    if (presignResponse.status >= 500) {
+  if (!ossKey) {
+    onStage?.("获取上传凭证…");
+    let presignResponse: Response;
+    try {
+      presignResponse = await fetchWithTimeout(
+        "/api/import/presign",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: file.name,
+            kind,
+            sizeBytes: file.size,
+            contentType,
+          }),
+        },
+        PRESIGN_TIMEOUT_MS,
+        signal
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === "upload_aborted") throw err;
       onCosFailed?.();
       if (canFallbackToProxy) {
         return uploadViaProxy(file, {
@@ -506,51 +621,78 @@ export async function uploadImportedDocument({
           signal,
         });
       }
+      throw err;
     }
-    throw new Error(presignPayload.message ?? presignPayload.error ?? `presign_failed:${presignResponse.status}`);
-  }
 
-  onStage?.("云存储直传中…");
-  try {
-    await putFileWithProgress(
-      presignPayload.uploadUrl,
-      file,
-      presignPayload.contentType || contentType,
-      {
-        onProgress,
-        onStage,
-        signal,
+    const presignPayload = (await presignResponse.json().catch(() => ({}))) as Partial<PresignResponse>;
+
+    if (presignResponse.status === 401) {
+      throw new Error("unauthorized");
+    }
+
+    if (!presignResponse.ok || !presignPayload.uploadUrl || !presignPayload.ossKey) {
+      if (presignResponse.status >= 500) {
+        onCosFailed?.();
+        if (canFallbackToProxy) {
+          return uploadViaProxy(file, {
+            title,
+            folder,
+            durationSec: resolvedDurationSec,
+            language,
+            onProgress,
+            onStage,
+            signal,
+          });
+        }
       }
-    );
-  } catch (error) {
-    if (error instanceof Error && error.message === "upload_aborted") {
+      throw new Error(presignPayload.message ?? presignPayload.error ?? `presign_failed:${presignResponse.status}`);
+    }
+
+    onStage?.("云存储直传中…");
+    try {
+      await putFileWithProgress(
+        presignPayload.uploadUrl,
+        file,
+        presignPayload.contentType || contentType,
+        {
+          onProgress,
+          onStage,
+          signal,
+        }
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message === "upload_aborted") {
+        throw error;
+      }
+      if (
+        error instanceof CosUploadError &&
+        (error.status === 451 ||
+          error.status === 0 ||
+          error.status === 403 ||
+          error.status === 408 ||
+          error.status >= 500)
+      ) {
+        tripCosCircuit();
+        onCosFailed?.();
+        if (canFallbackToProxy) {
+          onProgress?.(0);
+          return uploadViaProxy(file, {
+            title,
+            folder,
+            durationSec: resolvedDurationSec,
+            language,
+            onProgress,
+            onStage,
+            signal,
+          });
+        }
+        throw new Error(`cos_upload_failed:${error.status}:over_4mb`);
+      }
       throw error;
     }
-    if (
-      error instanceof CosUploadError &&
-      (error.status === 451 ||
-        error.status === 0 ||
-        error.status === 403 ||
-        error.status === 408 ||
-        error.status >= 500)
-    ) {
-      tripCosCircuit();
-      onCosFailed?.();
-      if (canFallbackToProxy) {
-        onProgress?.(0);
-        return uploadViaProxy(file, {
-          title,
-          folder,
-          durationSec: resolvedDurationSec,
-          language,
-          onProgress,
-          onStage,
-          signal,
-        });
-      }
-      throw new Error(`cos_upload_failed:${error.status}:over_4mb`);
-    }
-    throw error;
+
+    ossKey = presignPayload.ossKey;
+    finalContentType = presignPayload.contentType || contentType;
   }
 
   onStage?.("写入资料库…");
@@ -562,11 +704,11 @@ export async function uploadImportedDocument({
       body: JSON.stringify({
         title: title?.trim() || file.name.replace(/\.[^.]+$/, ""),
         kind,
-        ossKey: presignPayload.ossKey,
+        ossKey,
         sizeBytes: file.size,
         unitCount: Array.isArray(transcript) && transcript.length > 0 ? transcript.length : 0,
         folder: folder?.trim() || undefined,
-        mimeType: presignPayload.contentType || contentType,
+        mimeType: finalContentType,
         durationSec: resolvedDurationSec,
         language,
         ...(lastPosition ? { lastPosition } : {}),

@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-03 18:34
+// Timestamp: 2026-12-03 20:22
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
@@ -36,8 +36,11 @@ async function resolveUserId(request: Request) {
 }
 
 function choosePartSize(sizeBytes: number): number {
-  if (sizeBytes > 45 * 1024 * 1024) return 2_621_440; // 2.5 MB
-  return 1_572_864; // 1.5 MB (well above Aliyun OSS 100KB minimum, fast & resilient on 5G)
+  // Aliyun OSS minimum part size is 100 KB; keep chunks small (256 KB for typical files)
+  // so even 20-40 KB/s cross-border cellular uplinks finish every chunk well inside 60s timeout.
+  if (sizeBytes > 50 * 1024 * 1024) return 1_048_576; // 1 MB
+  if (sizeBytes > 15 * 1024 * 1024) return 524_288;   // 512 KB
+  return 262_144; // 256 KB
 }
 
 function isOwnedMultipartKey(ossKey: string, userId: string): boolean {
@@ -141,7 +144,7 @@ export async function POST(request: Request) {
 
     const partSize = choosePartSize(sizeBytes);
     const partCount = Math.max(1, Math.ceil(sizeBytes / partSize));
-    if (partCount > 200) {
+    if (partCount > 1000) {
       return NextResponse.json({ error: "too_many_parts" }, { status: 400 });
     }
 
