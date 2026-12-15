@@ -1,6 +1,6 @@
-// Timestamp: 2026-11-16 09:15
+// Timestamp: 2026-12-15 13:52
 import { useMemo } from "react";
-import { Image, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import Slider from "@react-native-community/slider";
 import { usePathname, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -45,14 +45,20 @@ export function GlobalMediaHost() {
     videoCurrentTime,
     videoDuration,
     videoError,
+    videoReloadNonce,
+    videoStartAtSec,
+    videoRecovering,
+    videoRecoveryMessage,
+    videoActiveUaMode,
     videoPlayerRef,
     seekingVideoRef,
     watchOverlay,
-    setVideoPlaying,
+    toggleVideoPlay,
     setVideoCurrentTime,
-    setVideoError,
-    seekVideoTo,
-    probeVideoDuration,
+    reloadVideo,
+    handleVideoStateChange,
+    handleVideoReady,
+    handleVideoFailure,
     closeVideo
   } = useBackgroundMedia();
 
@@ -148,42 +154,71 @@ export function GlobalMediaHost() {
             }
           >
             <YoutubePlayer
+              key={`${activeVideo.videoId}-${videoReloadNonce}-${videoActiveUaMode}`}
               baseUrlOverride="https://www.pcmuz.cn"
-              forceAndroidAutoplay
+              forceAndroidAutoplay={videoActiveUaMode === "chrome77"}
               height={showVideoStage ? (videoFullscreen ? fsFit.h : videoHeight) : pipVideoH}
               initialPlayerParams={{
                 controls: false,
                 modestbranding: true,
                 rel: false,
-                preventFullScreen: false
+                preventFullScreen: false,
+                ...(videoStartAtSec > 0 ? { start: videoStartAtSec } : {})
               }}
               onChangeState={(state: string) => {
-                if (state === "playing") {
-                  setVideoPlaying(true);
-                  void probeVideoDuration();
-                }
-                if (state === "paused" || state === "ended") {
-                  setVideoPlaying(false);
-                }
+                handleVideoStateChange(state);
               }}
               onError={(err: string) => {
-                setVideoError(err);
+                handleVideoFailure(err || "unknown_player_error", "player_error");
               }}
               onReady={() => {
-                void probeVideoDuration();
+                handleVideoReady();
               }}
               play={videoPlaying}
               playbackRate={videoRate}
               ref={videoPlayerRef}
               useLocalHTML
               videoId={activeVideo.videoId}
+              webViewProps={{
+                onRenderProcessGone: (syntheticEvent: { nativeEvent?: { didCrash?: boolean } }) => {
+                  const didCrash = syntheticEvent?.nativeEvent?.didCrash;
+                  handleVideoFailure(
+                    "render_process_gone",
+                    "render_process_gone",
+                    didCrash ? "WebView 渲染进程崩溃" : "WebView 渲染进程被系统回收"
+                  );
+                },
+                onError: (syntheticEvent: {
+                  nativeEvent?: { description?: string; code?: number };
+                }) => {
+                  const desc = syntheticEvent?.nativeEvent?.description || "WebView error";
+                  const code = syntheticEvent?.nativeEvent?.code;
+                  handleVideoFailure(
+                    "webview_error",
+                    "webview_error",
+                    `${code !== undefined ? `[${code}] ` : ""}${desc}`
+                  );
+                },
+                onHttpError: (syntheticEvent: {
+                  nativeEvent?: { statusCode?: number; url?: string };
+                }) => {
+                  const status = syntheticEvent?.nativeEvent?.statusCode;
+                  if (typeof status === "number" && status >= 400) {
+                    handleVideoFailure(
+                      `http_${status}`,
+                      "webview_http_error",
+                      `HTTP ${status} ${syntheticEvent?.nativeEvent?.url || ""}`
+                    );
+                  }
+                }
+              }}
               width={showVideoStage ? (videoFullscreen ? fsFit.w : width) : pipW}
             />
 
             {showVideoStage ? (
               <Pressable
                 onPress={() =>
-                  watchOverlay ? watchOverlay.onTogglePlay() : setVideoPlaying((p) => !p)
+                  watchOverlay ? watchOverlay.onTogglePlay() : toggleVideoPlay()
                 }
                 style={StyleSheet.absoluteFill}
               />
@@ -194,6 +229,16 @@ export function GlobalMediaHost() {
                 </View>
               </Pressable>
             )}
+
+            {/* 自动断点恢复遮罩：避免报错重挂载时黑屏无反馈 */}
+            {videoRecovering && showVideoStage ? (
+              <View pointerEvents="none" style={styles.recoveringOverlay}>
+                <ActivityIndicator color="#FFFFFF" size="small" />
+                <Text numberOfLines={2} style={styles.recoveringOverlayText}>
+                  {videoRecoveryMessage || "正在自动断点恢复…"}
+                </Text>
+              </View>
+            ) : null}
           </View>
 
           {/* 详情页顶部/全屏控制浮层 */}
@@ -217,9 +262,15 @@ export function GlobalMediaHost() {
                 </Pressable>
 
                 {videoError ? (
-                  <Text style={[styles.fsErrorText, { top: insets.top + 12, left: 16 }]}>
-                    播放器错误:{videoError}
-                  </Text>
+                  <View style={[styles.fsErrorRow, { top: insets.top + 10, left: 16 }]}>
+                    <Text style={styles.fsErrorText}>播放器错误:{videoError}</Text>
+                    <Pressable
+                      onPress={() => reloadVideo({ autoPlay: true, reason: "fullscreen_reload" })}
+                      style={styles.fsReloadBtn}
+                    >
+                      <Text style={styles.fsReloadText}>断点重载</Text>
+                    </Pressable>
+                  </View>
                 ) : null}
 
                 <View style={[styles.fsBottomBar, { paddingBottom: Math.max(insets.bottom, 10) }]}>
@@ -290,14 +341,13 @@ export function GlobalMediaHost() {
               <Pressable
                 hitSlop={6}
                 onPress={() => {
-                  setVideoPlaying((p) => !p);
-                  if (!videoPlaying && videoCurrentTime > 0) {
-                    seekVideoTo(videoCurrentTime);
-                  }
+                  toggleVideoPlay();
                 }}
                 style={styles.pipIconBtn}
               >
-                <Text style={styles.pipIconText}>{videoPlaying ? "⏸" : "▶"}</Text>
+                <Text style={styles.pipIconText}>
+                  {videoRecovering ? "…" : videoPlaying ? "⏸" : "▶"}
+                </Text>
               </Pressable>
               <Pressable hitSlop={6} onPress={closeVideo} style={styles.pipIconBtn}>
                 <Text style={styles.pipIconText}>✕</Text>
@@ -471,15 +521,49 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: "#fff"
   },
-  fsErrorText: {
+  fsErrorRow: {
     position: "absolute",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    zIndex: 55
+  },
+  fsErrorText: {
     fontSize: 12,
     color: "#FCA5A5",
-    backgroundColor: "rgba(0,0,0,0.65)",
+    backgroundColor: "rgba(0,0,0,0.68)",
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 6,
-    zIndex: 55
+    borderRadius: 6
+  },
+  fsReloadBtn: {
+    backgroundColor: colors.brand500,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill
+  },
+  fsReloadText: {
+    fontSize: 11.5,
+    fontWeight: "700",
+    color: "#FFFFFF"
+  },
+  recoveringOverlay: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: "rgba(0,0,0,0.58)",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 20,
+    gap: 8
+  },
+  recoveringOverlayText: {
+    fontSize: 12.5,
+    fontWeight: "600",
+    color: "#F8FAFC",
+    textAlign: "center"
   },
   fsCaptionBox: {
     position: "absolute",

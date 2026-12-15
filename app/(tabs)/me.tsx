@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 14:03
+// Timestamp: 2026-12-15 13:57
 import { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
@@ -19,6 +19,8 @@ import { checkForUpdate, currentVersion, type AppVersionInfo } from "@/api/appVe
 import { AdminSettings } from "@/components/AdminSettings";
 import { AppIcon, type AppIconName } from "@/components/AppIcon";
 import { UpdateDialog } from "@/components/UpdateDialog";
+import { VideoDiagnosticsModal } from "@/components/VideoDiagnosticsModal";
+import { useBackgroundMedia } from "@/context/BackgroundMediaContext";
 import { getPreferences, resetPreferences } from "@/lib/preferences";
 import { stopSpeaking } from "@/lib/speech";
 import { colors, radius, spacing } from "@/theme";
@@ -36,6 +38,8 @@ export default function MeScreen() {
     null
   );
   const [credits, setCredits] = useState<string | null>(null);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const { videoUaMode } = useBackgroundMedia();
 
   const loadCredits = useCallback(async () => {
     try {
@@ -200,6 +204,20 @@ export default function MeScreen() {
 
           <Pressable
             accessibilityRole="button"
+            onPress={() => setDiagOpen(true)}
+            style={({ pressed }) => [styles.metaRow, pressed && styles.metaRowPressed]}
+          >
+            <Text style={styles.metaLabel}>视频播放器诊断与兼容</Text>
+            <View style={styles.rowRight}>
+              <Text style={styles.metaAction}>
+                {videoUaMode === "system" ? "系统默认 UA" : "Chrome 77"}
+              </Text>
+              <AppIcon color={colors.textTertiary} name="chevron" size={14} />
+            </View>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
             onPress={confirmReset}
             style={({ pressed }) => [styles.metaRow, pressed && styles.metaRowPressed]}
           >
@@ -228,6 +246,11 @@ export default function MeScreen() {
         info={update?.info ?? null}
         onDismiss={() => setUpdate(null)}
         visible={Boolean(update)}
+      />
+
+      <VideoDiagnosticsModal
+        onClose={() => setDiagOpen(false)}
+        visible={diagOpen}
       />
     </SafeAreaView>
   );

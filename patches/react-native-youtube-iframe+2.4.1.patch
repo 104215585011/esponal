@@ -1,8 +1,61 @@
+diff --git a/node_modules/react-native-youtube-iframe/index.d.ts b/node_modules/react-native-youtube-iframe/index.d.ts
+index 5e00e80..a5267b0 100644
+--- a/node_modules/react-native-youtube-iframe/index.d.ts
++++ b/node_modules/react-native-youtube-iframe/index.d.ts
+@@ -18,6 +18,15 @@ export enum PLAYER_ERRORS {
+   INVALID_PARAMETER = 'invalid_parameter',
+ }
+ 
++export interface YoutubePlayerDiagnostics {
++  bufferedFraction: number | null;
++  playerState: number | null;
++  playbackRate: number | null;
++  currentTime: number | null;
++  duration: number | null;
++  userAgent: string;
++}
++
+ export interface YoutubeIframeRef {
+   getDuration: () => Promise<number>;
+   getVideoUrl: () => Promise<string>;
+@@ -27,6 +36,7 @@ export interface YoutubeIframeRef {
+   getPlaybackRate: () => Promise<number>;
+   getAvailablePlaybackRates: () => Promise<number[]>;
+   seekTo: (seconds: number, allowSeekAhead: boolean) => void;
++  getDiagnostics?: () => Promise<YoutubePlayerDiagnostics | null>;
+ }
+ 
+ export interface InitialPlayerParams {
 diff --git a/node_modules/react-native-youtube-iframe/lib/commonjs/PlayerScripts.js b/node_modules/react-native-youtube-iframe/lib/commonjs/PlayerScripts.js
-index 7867fe7..44e260b 100644
+index 7867fe7..257aa78 100644
 --- a/node_modules/react-native-youtube-iframe/lib/commonjs/PlayerScripts.js
 +++ b/node_modules/react-native-youtube-iframe/lib/commonjs/PlayerScripts.js
-@@ -136,6 +136,14 @@ const MAIN_SCRIPT = (videoId, playList, initialPlayerParams, allowWebViewZoom, c
+@@ -37,6 +37,24 @@ true;
+   getAvailablePlaybackRatesScript: `
+ window.ReactNativeWebView.postMessage(JSON.stringify({eventType: 'getAvailablePlaybackRates', data: player.getAvailablePlaybackRates()}));
+ true;
++`,
++  getDiagnosticsScript: `
++(function(){
++  try {
++    var data = {
++      bufferedFraction: (player && typeof player.getVideoLoadedFraction === 'function') ? player.getVideoLoadedFraction() : null,
++      playerState: (player && typeof player.getPlayerState === 'function') ? player.getPlayerState() : null,
++      playbackRate: (player && typeof player.getPlaybackRate === 'function') ? player.getPlaybackRate() : null,
++      currentTime: (player && typeof player.getCurrentTime === 'function') ? player.getCurrentTime() : null,
++      duration: (player && typeof player.getDuration === 'function') ? player.getDuration() : null,
++      userAgent: (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : ''
++    };
++    window.ReactNativeWebView.postMessage(JSON.stringify({eventType: 'getDiagnostics', data: data}));
++  } catch (e) {
++    window.ReactNativeWebView.postMessage(JSON.stringify({eventType: 'getDiagnostics', data: null}));
++  }
++})();
++true;
+ `,
+   setVolume: volume => {
+     return `player.setVolume(${volume}); true;`;
+@@ -136,6 +154,14 @@ const MAIN_SCRIPT = (videoId, playList, initialPlayerParams, allowWebViewZoom, c
        name="viewport"
        content="width=device-width, ${scale}"
      >
@@ -17,7 +70,7 @@ index 7867fe7..44e260b 100644
      <style>
        body {
          margin: 0;
-@@ -214,12 +222,27 @@ const MAIN_SCRIPT = (videoId, playList, initialPlayerParams, allowWebViewZoom, c
+@@ -214,12 +240,27 @@ const MAIN_SCRIPT = (videoId, playList, initialPlayerParams, allowWebViewZoom, c
          window.ReactNativeWebView.postMessage(JSON.stringify({eventType: 'playerQualityChange', data: event.data}))
        }
  
@@ -45,7 +98,7 @@ index 7867fe7..44e260b 100644
          window.ReactNativeWebView.postMessage(JSON.stringify({eventType: 'playerStateChange', data: event.data}))
        }
  
-@@ -256,6 +279,21 @@ const MAIN_SCRIPT = (videoId, playList, initialPlayerParams, allowWebViewZoom, c
+@@ -256,6 +297,21 @@ const MAIN_SCRIPT = (videoId, playList, initialPlayerParams, allowWebViewZoom, c
              case 'unMuteVideo':
                player.unMute();
                break;
@@ -68,7 +121,7 @@ index 7867fe7..44e260b 100644
          } catch (error) {
            console.error('Error parsing data', event, error);
 diff --git a/node_modules/react-native-youtube-iframe/lib/commonjs/YoutubeIframe.js b/node_modules/react-native-youtube-iframe/lib/commonjs/YoutubeIframe.js
-index 0be2dad..6ee88eb 100644
+index 0be2dad..3d9ba85 100644
 --- a/node_modules/react-native-youtube-iframe/lib/commonjs/YoutubeIframe.js
 +++ b/node_modules/react-native-youtube-iframe/lib/commonjs/YoutubeIframe.js
 @@ -54,7 +54,17 @@ const YoutubeIframe = (props, ref) => {
@@ -128,7 +181,32 @@ index 0be2dad..6ee88eb 100644
        });
      },
      isMuted: () => {
-@@ -123,10 +153,13 @@ const YoutubeIframe = (props, ref) => {
+@@ -100,7 +130,24 @@ const YoutubeIframe = (props, ref) => {
+       });
+     },
+     seekTo: (seconds, allowSeekAhead) => {
++      if (!webViewRef.current) return;
+       webViewRef.current.injectJavaScript(_PlayerScripts.PLAYER_FUNCTIONS.seekToScript(seconds, allowSeekAhead));
++    },
++    getDiagnostics: () => {
++      if (!webViewRef.current) return Promise.resolve(null);
++      eventEmitter.current.removeAllListeners('getDiagnostics');
++      webViewRef.current.injectJavaScript(_PlayerScripts.PLAYER_FUNCTIONS.getDiagnosticsScript);
++      return new Promise(resolve => {
++        const timer = setTimeout(() => {
++          eventEmitter.current.removeListener('getDiagnostics', onVal);
++          resolve(null);
++        }, 1200);
++        const onVal = val => {
++          clearTimeout(timer);
++          resolve(val);
++        };
++        eventEmitter.current.once('getDiagnostics', onVal);
++      });
+     }
+   }), []);
+   (0, _react.useEffect)(() => {
+@@ -123,10 +170,13 @@ const YoutubeIframe = (props, ref) => {
      });
    }, [sendPostMessage, volume]);
    (0, _react.useEffect)(() => {
@@ -143,3 +221,23 @@ index 0be2dad..6ee88eb 100644
    (0, _react.useEffect)(() => {
      if (!playerReady || lastVideoIdRef.current === videoId) {
        // no instance of player is ready
+@@ -168,7 +218,7 @@ const YoutubeIframe = (props, ref) => {
+           onPlaybackQualityChange(message.data);
+           break;
+         case 'playerError':
+-          onError(_constants.PLAYER_ERROR[message.data]);
++          onError(_constants.PLAYER_ERROR[message.data] || ('error_' + String(message.data)));
+           break;
+         case 'playbackRateChange':
+           onPlaybackRateChange(message.data);
+@@ -236,8 +286,8 @@ const YoutubeIframe = (props, ref) => {
+       allowsFullscreenVideo: !initialPlayerParamsRef.current.preventFullScreen,
+       userAgent: forceAndroidAutoplay ? _reactNative.Platform.select({
+         android: _constants.CUSTOM_USER_AGENT,
+-        ios: ''
+-      }) : ''
++        ios: undefined
++      }) : undefined
+       // props above this are override-able
+ 
+       // --

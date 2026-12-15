@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-19 17:11
+// Timestamp: 2026-12-15 13:56
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -33,7 +33,9 @@ import {
 import { findActiveCueIndex } from "@/lib/subtitleTiming";
 import { LookupSheet } from "@/components/LookupSheet";
 import { TranscriptRow } from "@/components/TranscriptRow";
+import { VideoDiagnosticsModal } from "@/components/VideoDiagnosticsModal";
 import { useBackgroundMedia } from "@/context/BackgroundMediaContext";
+import { describeVideoError } from "@/lib/videoDiagnostics";
 import {
   adoptServerProgress,
   clearWatchProgress,
@@ -84,19 +86,26 @@ export default function WatchPlayerScreen() {
     videoCurrentTime: currentTime,
     videoDuration: duration,
     videoError: playerError,
+    videoRecovering,
+    videoRecoveryMessage,
+    videoActiveUaMode,
     videoPlayerRef: playerRef,
     seekingVideoRef: seekingRef,
     openVideo,
     setVideoPlaying: setPlaying,
+    toggleVideoPlay,
     setVideoRate: setRate,
     setVideoBgEnabled: setBgEnabled,
     setVideoFullscreen: setFullscreen,
     setVideoCurrentTime: setCurrentTime,
     seekVideoTo,
-    probeVideoDuration,
+    reloadVideo,
+    switchVideoUaMode,
     setWatchOverlay,
     onWatchUnmount
   } = useBackgroundMedia();
+
+  const [diagOpen, setDiagOpen] = useState(false);
 
   const listRef = useRef<FlatList<Cue>>(null);
 
@@ -507,11 +516,13 @@ export default function WatchPlayerScreen() {
   useEffect(() => {
     setWatchOverlay({
       onBack: () => router.back(),
-      onTogglePlay: () => setPlaying((prev) => !prev),
+      onTogglePlay: toggleVideoPlay,
       onEnterFullscreen: () => void enterFullscreen(),
       onExitFullscreen: () => void exitFullscreen(),
       onDownloadSubtitles: handleDownloadSubtitles,
       onSeek: seekTo,
+      onReloadVideo: () => reloadVideo({ autoPlay: true, reason: "overlay_reload" }),
+      onOpenDiagnostics: () => setDiagOpen(true),
       downloadRunning: downloadJob.running,
       captionEs: cues[activeIndex]?.text ?? null,
       captionZh: bilingual ? (translations[activeIndex] ?? null) : null
@@ -519,11 +530,12 @@ export default function WatchPlayerScreen() {
   }, [
     setWatchOverlay,
     router,
-    setPlaying,
+    toggleVideoPlay,
     enterFullscreen,
     exitFullscreen,
     handleDownloadSubtitles,
     seekTo,
+    reloadVideo,
     downloadJob.running,
     cues,
     activeIndex,
@@ -600,8 +612,46 @@ export default function WatchPlayerScreen() {
           <Text style={styles.dlDone}>✓ 双语字幕讲义已保存,可在「我的-我的下载」打开</Text>
         ) : null}
 
-        {playerError ? (
-          <Text style={styles.playerErrorText}>播放器错误:{playerError}</Text>
+        {videoRecovering ? (
+          <View style={styles.recoveringBanner}>
+            <ActivityIndicator color={colors.brand600} size="small" />
+            <Text style={styles.recoveringBannerText}>
+              {videoRecoveryMessage || "正在自动断点恢复播放…"}
+            </Text>
+          </View>
+        ) : playerError ? (
+          <View style={styles.playerErrorCard}>
+            <View style={styles.playerErrorTop}>
+              <Text style={styles.playerErrorText}>
+                {describeVideoError(playerError).title}（{playerError}）
+              </Text>
+              <Pressable hitSlop={8} onPress={() => setDiagOpen(true)}>
+                <Text style={styles.playerErrorLogLink}>故障日志</Text>
+              </Pressable>
+            </View>
+            <View style={styles.playerErrorActions}>
+              <Pressable
+                onPress={() => reloadVideo({ autoPlay: true, reason: "watch_error_card_reload" })}
+                style={styles.playerReloadBtn}
+              >
+                <Text style={styles.playerReloadBtnText}>
+                  {currentTime > 1
+                    ? `从 ${formatClock(currentTime)} 重新加载`
+                    : "重新加载播放器"}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() =>
+                  switchVideoUaMode(videoActiveUaMode === "system" ? "chrome77" : "system")
+                }
+                style={styles.playerSwitchUaBtn}
+              >
+                <Text style={styles.playerSwitchUaText}>
+                  切换{videoActiveUaMode === "system" ? "Chrome77" : "默认内核"}重试
+                </Text>
+              </Pressable>
+            </View>
+          </View>
         ) : null}
         <View style={styles.progressRow}>
           <Text style={styles.timeText}>{formatClock(currentTime)}</Text>
@@ -635,10 +685,12 @@ export default function WatchPlayerScreen() {
           </Pressable>
 
           <Pressable
-            onPress={() => setPlaying((prev) => !prev)}
+            onPress={toggleVideoPlay}
             style={styles.playButton}
           >
-            <Text style={styles.playIcon}>{playing ? "⏸" : "▶"}</Text>
+            <Text style={styles.playIcon}>
+              {videoRecovering ? "…" : playing ? "⏸" : "▶"}
+            </Text>
           </Pressable>
 
           <Pressable onPress={() => stepCue(1)} style={styles.stepButton} hitSlop={8}>
@@ -710,6 +762,24 @@ export default function WatchPlayerScreen() {
               后台播
             </Text>
           </Pressable>
+
+          {/* 播放器诊断与兼容内核切换入口 */}
+          <Pressable
+            onPress={() => setDiagOpen(true)}
+            style={[
+              styles.followChip,
+              videoActiveUaMode === "chrome77" && styles.followChipOn
+            ]}
+          >
+            <Text
+              style={[
+                styles.followChipText,
+                videoActiveUaMode === "chrome77" && styles.followChipTextOn
+              ]}
+            >
+              {videoActiveUaMode === "chrome77" ? "兼容UA" : "诊断"}
+            </Text>
+          </Pressable>
         </View>
       </View>
 
@@ -772,6 +842,11 @@ export default function WatchPlayerScreen() {
         sourceType="video"
         sourceUrl={`youtube://${String(videoId)}`}
         word={lookupWord}
+      />
+
+      <VideoDiagnosticsModal
+        onClose={() => setDiagOpen(false)}
+        visible={diagOpen}
       />
     </View>
   );
@@ -938,11 +1013,77 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.border
   },
-  playerErrorText: {
-    fontSize: 12,
-    color: colors.danger,
+  recoveringBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginHorizontal: spacing.md,
+    marginTop: spacing.sm,
     paddingHorizontal: spacing.md,
-    paddingTop: spacing.sm
+    paddingVertical: 8,
+    borderRadius: radius.sm,
+    backgroundColor: colors.brand50
+  },
+  recoveringBannerText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "600",
+    color: colors.brand700
+  },
+  playerErrorCard: {
+    marginHorizontal: spacing.md,
+    marginTop: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: colors.dangerBg,
+    gap: 8
+  },
+  playerErrorTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8
+  },
+  playerErrorText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "600",
+    color: colors.danger
+  },
+  playerErrorLogLink: {
+    fontSize: 11.5,
+    fontWeight: "700",
+    color: colors.danger,
+    textDecorationLine: "underline"
+  },
+  playerErrorActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8
+  },
+  playerReloadBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.brand500
+  },
+  playerReloadBtnText: {
+    fontSize: 11.5,
+    fontWeight: "700",
+    color: "#FFFFFF"
+  },
+  playerSwitchUaBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.bg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border
+  },
+  playerSwitchUaText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    color: colors.textSecondary
   },
   progressRow: {
     flexDirection: "row",

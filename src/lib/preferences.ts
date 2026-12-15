@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 14:03
+// Timestamp: 2026-12-15 13:45
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 /**
@@ -15,6 +15,8 @@ const KEY = "esponal.preferences.v1";
 
 export type SpeechAccent = "es-ES" | "es-MX" | "es-AR";
 export type LearningLanguage = "es" | "de" | "en" | "fr" | "ja";
+/** Android YouTube WebView 浏览器身份：system = 系统原生 WebView，chrome77 = 旧版 Chrome 77 模拟 */
+export type VideoUaMode = "system" | "chrome77";
 
 export function normalizeSupportedLang(raw?: string | null): LearningLanguage | null {
   if (raw === "es" || raw === "de" || raw === "en" || raw === "fr" || raw === "ja") {
@@ -49,6 +51,8 @@ export type Preferences = {
   autoSpeakReview: boolean;
   /** 视频播放倍速:精听的人习惯长期用 0.75,不该每次进页面都回到 1x */
   videoRate: number;
+  /** 视频 WebView 浏览器身份（用于排查兼容性：system 系统默认 vs chrome77 旧版模拟） */
+  videoUaMode: VideoUaMode;
   /** 私有音频精听播完当前曲目后自动连播同专辑下一曲 */
   autoPlayNextAudio: boolean;
   /** 进入尚无字幕的私有音频时自动调用 AI 生成双语字幕 */
@@ -64,6 +68,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   // 复习卡自动发音比较打扰,默认关
   autoSpeakReview: false,
   videoRate: 1,
+  // 默认使用 Android 系统原生 WebView UA，避免伪装老旧 Chrome 77 被 YouTube 拒绝
+  videoUaMode: "system",
   // 教材音频按专辑连听体验更好,默认开
   autoPlayNextAudio: true,
   // AI 生成字幕会消耗配额,默认关,用户可在播放器或设置页一键开启
@@ -110,6 +116,7 @@ function normalize(raw: unknown): Preferences {
       typeof value.videoRate === "number" && value.videoRate >= 0.5 && value.videoRate <= 2
         ? value.videoRate
         : DEFAULT_PREFERENCES.videoRate,
+    videoUaMode: value.videoUaMode === "chrome77" ? "chrome77" : "system",
     autoPlayNextAudio: value.autoPlayNextAudio !== false,
     autoGenerateAudioSubtitles: value.autoGenerateAudioSubtitles === true
   };
