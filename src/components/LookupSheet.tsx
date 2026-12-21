@@ -797,10 +797,10 @@ const styles = StyleSheet.create({
   langPillText: { fontSize: 11.5, fontWeight: "700", color: colors.textTertiary },
   langPillTextActive: { color: colors.brand700 },
   langWarnBanner: {
-    backgroundColor: "#FEF3C7",
+    backgroundColor: colors.amber50,
     borderRadius: radius.sm,
     borderWidth: 1,
-    borderColor: "#F59E0B",
+    borderColor: "rgba(251, 191, 36, 0.36)",
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     marginBottom: spacing.xs
@@ -809,7 +809,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
     fontWeight: "600",
-    color: "#92400E"
+    color: colors.amber700
   },
   articleBox: {
     marginTop: spacing.xs,

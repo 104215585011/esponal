@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-30 22:26
+// Timestamp: 2026-12-21 13:34
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Slider from "@react-native-community/slider";
 import { useLocalSearchParams, useRouter } from "expo-router";
@@ -20,6 +20,8 @@ import {
   type PodcastCue
 } from "@/api/podcasts";
 // Timestamp: 2026-11-17 23:12
+import { AppIcon } from "@/components/AppIcon";
+import { LuminousDotField, MiniWaveDots, PulsePlayButton } from "@/components/LuminousEffects";
 import { LookupSheet } from "@/components/LookupSheet";
 import { useBackgroundMedia } from "@/context/BackgroundMediaContext";
 import { detectPhrasesInSentence, type DetectedPhraseSpan } from "@/lib/phraseDetector";
@@ -347,7 +349,7 @@ export default function PodcastPlayerScreen() {
     <SafeAreaView edges={["top"]} style={styles.safe}>
       <View style={styles.header}>
         <Pressable hitSlop={12} onPress={() => router.back()} style={styles.backBtn}>
-          <Text style={styles.back}>‹</Text>
+          <AppIcon color="#E2E8F0" name="back" size={22} />
         </Pressable>
         <Text numberOfLines={1} style={styles.headerTitle}>
           {showTitle}
@@ -357,14 +359,15 @@ export default function PodcastPlayerScreen() {
         </Pressable>
       </View>
 
-      {/* 深色音频舞台：封面 + 后台/锁屏播提示 + 精听控制台 */}
+      {/* 深空极光音频舞台：封面 + 微光波点极光底纹 + 呼吸光环主播放键 + 精听控制台 */}
       <View style={styles.stage}>
+        <LuminousDotField accent={loopAnchor !== null ? "indigo" : "emerald"} height={280} />
         <View style={styles.heroRow}>
           {proxiedCoverUrl ? (
             <Image source={{ uri: proxiedCoverUrl }} style={styles.coverArt} />
           ) : (
             <View style={styles.coverFallback}>
-              <Text style={styles.coverFallbackIcon}>🎧</Text>
+              <AppIcon color="#6EE7B7" name="headphones" size={28} />
             </View>
           )}
           <View style={styles.heroTextCol}>
@@ -378,30 +381,33 @@ export default function PodcastPlayerScreen() {
             <Text numberOfLines={2} style={styles.title}>
               {title}
             </Text>
-            <Text style={styles.statusChip}>
-              {status.isBuffering && !status.playing
-                ? "● 缓冲中…"
-                : status.playing
-                  ? "● 正在播放 · 支持熄屏收听"
-                  : status.isLoaded
-                    ? "已就绪"
-                    : rawAudioUrl
-                      ? "正在连接音频"
-                      : "无音频"}
-            </Text>
+            <View style={styles.statusRow}>
+              {status.playing ? <MiniWaveDots color="#34D399" height={10} playing /> : null}
+              <Text style={styles.statusChip}>
+                {status.isBuffering && !status.playing
+                  ? "缓冲中…"
+                  : status.playing
+                    ? "正在播放 · 支持熄屏收听"
+                    : status.isLoaded
+                      ? "已就绪"
+                      : rawAudioUrl
+                        ? "正在连接音频"
+                        : "无音频"}
+              </Text>
+            </View>
           </View>
         </View>
 
         <View style={styles.sliderWrap}>
           <Slider
-            maximumTrackTintColor="rgba(255,255,255,0.22)"
+            maximumTrackTintColor="rgba(148, 163, 184, 0.24)"
             maximumValue={Math.max(1, duration)}
-            minimumTrackTintColor={colors.brand500}
+            minimumTrackTintColor="#34D399"
             minimumValue={0}
             onSlidingComplete={(val) => {
               seekPodcastTo(val);
             }}
-            thumbTintColor="#FFFFFF"
+            thumbTintColor="#6EE7B7"
             value={Math.min(currentTime, Math.max(1, duration))}
           />
           <View style={styles.clockRow}>
@@ -415,13 +421,12 @@ export default function PodcastPlayerScreen() {
             <Text style={styles.jumpText}>-15s</Text>
           </Pressable>
 
-          <Pressable onPress={togglePlay} style={styles.playBtn}>
-            {status.isBuffering && !status.playing ? (
-              <ActivityIndicator color="#FFFFFF" />
-            ) : (
-              <Text style={styles.playText}>{status.playing ? "暂停" : "播放"}</Text>
-            )}
-          </Pressable>
+          <PulsePlayButton
+            loading={status.isBuffering && !status.playing}
+            onPress={togglePlay}
+            playing={status.playing}
+            size={48}
+          />
 
           <Pressable onPress={() => jumpBy(15)} style={styles.jumpBtn}>
             <Text style={styles.jumpText}>+15s</Text>
@@ -736,48 +741,53 @@ function InteractiveSpanishBlock({
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.bgSubtle },
   header: {
-    height: 46,
+    height: 48,
     paddingHorizontal: spacing.lg,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    backgroundColor: "#0F172A"
+    backgroundColor: "#0B1325"
   },
   backBtn: { width: 48, alignItems: "flex-start" },
-  back: { fontSize: 26, color: "#E2E8F0", lineHeight: 28 },
   headerTitle: { flex: 1, textAlign: "center", fontSize: 14.5, fontWeight: "700", color: "#F8FAFC" },
   minBtn: {
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: radius.pill,
-    backgroundColor: "rgba(255,255,255,0.1)"
+    backgroundColor: "rgba(255,255,255,0.08)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.12)"
   },
   minBtnText: { fontSize: 11.5, fontWeight: "700", color: "#E2E8F0" },
   stage: {
-    backgroundColor: "#0F172A",
+    backgroundColor: "#0B1325",
     paddingHorizontal: spacing.xl,
     paddingTop: spacing.sm,
     paddingBottom: spacing.lg,
-    gap: spacing.sm
+    gap: spacing.sm,
+    overflow: "hidden",
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(52, 211, 153, 0.16)"
   },
   heroRow: { flexDirection: "row", alignItems: "center", gap: 12 },
   coverArt: {
     width: 72,
     height: 72,
-    borderRadius: 14,
-    backgroundColor: "#1E293B",
+    borderRadius: 16,
+    backgroundColor: "#16213A",
     borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.12)"
+    borderColor: "rgba(52, 211, 153, 0.25)"
   },
   coverFallback: {
     width: 72,
     height: 72,
-    borderRadius: 14,
-    backgroundColor: "#1E293B",
+    borderRadius: 16,
+    backgroundColor: "rgba(16, 185, 129, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(52, 211, 153, 0.28)",
     alignItems: "center",
     justifyContent: "center"
   },
-  coverFallbackIcon: { fontSize: 28 },
   heroTextCol: { flex: 1, gap: 4 },
   metaRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   levelBadge: {
@@ -799,6 +809,7 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     borderRadius: radius.pill
   },
+  statusRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   statusChip: { fontSize: 11.5, fontWeight: "600", color: "#94A3B8" },
   title: { fontSize: 16, fontWeight: "800", color: "#FFFFFF", lineHeight: 22 },
   sliderWrap: { gap: 2, marginTop: 2 },
@@ -902,7 +913,7 @@ const styles = StyleSheet.create({
   subActionTitle: { fontSize: 13, fontWeight: "700", color: colors.text },
   subActionHint: { fontSize: 11.5, color: colors.textSecondary, lineHeight: 16 },
   genSubBtn: {
-    backgroundColor: colors.brand600,
+    backgroundColor: colors.brand500,
     borderRadius: radius.pill,
     paddingHorizontal: 12,
     paddingVertical: 8,
@@ -925,7 +936,7 @@ const styles = StyleSheet.create({
   emptyTitle: { fontSize: 14, fontWeight: "700", color: colors.text },
   emptyHint: { fontSize: 12.5, color: colors.textSecondary, textAlign: "center", lineHeight: 18 },
   cueCard: {
-    backgroundColor: colors.bg,
+    backgroundColor: colors.surface,
     borderRadius: radius.lg,
     borderWidth: 1,
     borderColor: colors.border,
@@ -933,8 +944,8 @@ const styles = StyleSheet.create({
     gap: 6
   },
   cueCardActive: {
-    backgroundColor: colors.brand50,
-    borderColor: colors.brand500
+    backgroundColor: "rgba(16, 185, 129, 0.13)",
+    borderColor: "rgba(52, 211, 153, 0.42)"
   },
   cueHead: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   cueTime: {
@@ -950,36 +961,36 @@ const styles = StyleSheet.create({
   wordTap: { color: colors.text },
   spanBlock: { gap: 4 },
   phraseTap: {
-    color: "#B45309",
-    backgroundColor: "rgba(251, 191, 36, 0.18)",
+    color: "#FBBF24",
+    backgroundColor: "rgba(251, 191, 36, 0.14)",
     fontWeight: "700",
     textDecorationLine: "underline",
-    textDecorationColor: "rgba(217, 119, 6, 0.55)"
+    textDecorationColor: "rgba(251, 191, 36, 0.55)"
   },
   collocationRow: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 },
   collocationChip: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingHorizontal: 9,
+    paddingVertical: 3.5,
     borderRadius: radius.pill,
-    backgroundColor: "#FEF3C7",
+    backgroundColor: "rgba(251, 191, 36, 0.12)",
     borderWidth: 1,
-    borderColor: "#FDE68A"
+    borderColor: "rgba(251, 191, 36, 0.34)"
   },
   collocationBadge: {
     fontSize: 10,
     fontWeight: "800",
-    color: "#92400E",
-    backgroundColor: "rgba(217, 119, 6, 0.16)",
+    color: "#FBBF24",
+    backgroundColor: "rgba(251, 191, 36, 0.18)",
     paddingHorizontal: 5,
     paddingVertical: 1,
     borderRadius: 4,
     overflow: "hidden"
   },
-  collocationLemma: { fontSize: 12, fontWeight: "700", color: "#78350F" },
-  collocationZh: { fontSize: 11.5, fontWeight: "500", color: "#92400E", maxWidth: 140 },
+  collocationLemma: { fontSize: 12, fontWeight: "700", color: "#FDE68A" },
+  collocationZh: { fontSize: 11.5, fontWeight: "500", color: "#FCD34D", maxWidth: 140 },
   notesCard: {
     backgroundColor: colors.bg,
     borderRadius: radius.xl,

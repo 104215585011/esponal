@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 14:03
+// Timestamp: 2026-12-21 11:38
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -24,6 +24,7 @@ import {
   type WatchHistoryItem
 } from "@/api/stats";
 import { AppIcon, type AppIconName } from "@/components/AppIcon";
+import { LuminousDotField } from "@/components/LuminousEffects";
 import { usePreferences } from "@/hooks/usePreferences";
 import {
   LEARNING_LANGUAGE_OPTIONS,
@@ -325,6 +326,8 @@ export default function HomeScreen() {
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
+      {/* 深空极光 · 呼吸光球与光炫波点背景 */}
+      <LuminousDotField accent="emerald" height={340} />
       <ScrollView
         contentContainerStyle={styles.scroll}
         refreshControl={
@@ -378,6 +381,7 @@ export default function HomeScreen() {
 
         {/* 主引导卡：泛听泛读优先 + 温和复习联动 */}
         <View style={styles.heroCard}>
+          <LuminousDotField accent="emerald" height={210} />
           <Text style={styles.heroEyebrow}>
             IMMERSION · {activeLangMeta.label}泛听泛读
           </Text>
@@ -422,7 +426,7 @@ export default function HomeScreen() {
               }}
               style={({ pressed }) => [styles.heroPrimaryBtn, pressed && styles.pressed]}
             >
-              <AppIcon color={colors.brand700} name="play" size={14} />
+              <AppIcon color="#FFFFFF" name="play" size={14} />
               <Text style={styles.heroPrimaryText}>
                 {canResume ? "继续观看" : "去看视频"}
               </Text>
@@ -720,12 +724,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 7,
     borderRadius: radius.pill,
-    backgroundColor: colors.bg,
+    backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border
   },
   topPillText: { fontSize: 12, fontWeight: "600", color: colors.textSecondary },
-  pressed: { opacity: 0.78 },
+  pressed: { opacity: 0.84, transform: [{ scale: 0.975 }] },
   hello: {
     marginTop: spacing.lg,
     fontSize: 21,
@@ -736,27 +740,35 @@ const styles = StyleSheet.create({
   },
   heroCard: {
     marginTop: spacing.md,
-    backgroundColor: colors.brand600,
+    backgroundColor: "#101E33",
     borderRadius: radius.xl,
+    borderWidth: 1,
+    borderColor: "rgba(52, 211, 153, 0.34)",
     padding: spacing.lg + 2,
-    gap: 6
+    gap: 6,
+    overflow: "hidden",
+    shadowColor: "#10B981",
+    shadowOpacity: 0.18,
+    shadowRadius: 20,
+    shadowOffset: { width: 0, height: 8 },
+    elevation: 6
   },
   heroEyebrow: {
     fontSize: 10.5,
     fontWeight: "700",
     letterSpacing: 1.2,
-    color: "rgba(255,255,255,0.8)"
+    color: colors.brand600
   },
   heroTitle: {
     fontSize: 18,
     lineHeight: 25,
     fontWeight: "800",
-    color: "#fff"
+    color: "#F8FAFC"
   },
   heroSub: {
     fontSize: 12.5,
     lineHeight: 18,
-    color: "rgba(255,255,255,0.86)"
+    color: colors.textSecondary
   },
   heroActions: {
     marginTop: spacing.sm,
@@ -768,18 +780,25 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    backgroundColor: "#fff",
+    backgroundColor: colors.brand500,
     borderRadius: radius.md,
-    paddingHorizontal: 14,
-    paddingVertical: 10
+    paddingHorizontal: 15,
+    paddingVertical: 10,
+    shadowColor: "#10B981",
+    shadowOpacity: 0.45,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 5
   },
   heroPrimaryText: {
     fontSize: 13,
     fontWeight: "700",
-    color: colors.brand700
+    color: "#FFFFFF"
   },
   heroGhostBtn: {
-    backgroundColor: "rgba(255,255,255,0.18)",
+    backgroundColor: "rgba(255,255,255,0.09)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.16)",
     borderRadius: radius.md,
     paddingHorizontal: 14,
     paddingVertical: 10
@@ -787,7 +806,7 @@ const styles = StyleSheet.create({
   heroGhostText: {
     fontSize: 13,
     fontWeight: "600",
-    color: "#fff"
+    color: "#E2E8F0"
   },
   section: { marginTop: spacing.xl },
   sectionHead: {
@@ -801,7 +820,7 @@ const styles = StyleSheet.create({
   historyRow: { gap: spacing.md, paddingRight: spacing.md },
   historyCard: {
     width: 172,
-    backgroundColor: colors.bg,
+    backgroundColor: colors.surface,
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.border,
@@ -834,7 +853,7 @@ const styles = StyleSheet.create({
   },
   toolCard: {
     width: "48.3%",
-    backgroundColor: colors.bg,
+    backgroundColor: colors.surface,
     borderRadius: radius.lg,
     borderWidth: 1,
     borderColor: colors.border,
@@ -871,7 +890,7 @@ const styles = StyleSheet.create({
   },
   vocabCard: {
     marginTop: spacing.xl,
-    backgroundColor: colors.bg,
+    backgroundColor: colors.surface,
     borderRadius: radius.lg,
     borderWidth: 1,
     borderColor: colors.border,

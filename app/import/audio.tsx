@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-02 04:58
+// Timestamp: 2026-12-21 13:32
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
@@ -32,6 +32,13 @@ import {
   type AudioSiblingTrack
 } from "@/api/importAudio";
 import { useAuth } from "@/auth/AuthProvider";
+import { AppIcon } from "@/components/AppIcon";
+import {
+  AcousticDotVisualizer,
+  LuminousDotField,
+  MiniWaveDots,
+  PulsePlayButton
+} from "@/components/LuminousEffects";
 import { LookupSheet } from "@/components/LookupSheet";
 import { usePreferences } from "@/hooks/usePreferences";
 import {
@@ -668,7 +675,7 @@ export default function ImportedAudioPlayerScreen() {
       {/* Top Bar */}
       <View style={styles.topBar}>
         <Pressable hitSlop={10} onPress={() => router.back()} style={styles.backBtn}>
-          <Text style={styles.backIcon}>‹</Text>
+          <AppIcon color={colors.text} name="back" size={22} />
         </Pressable>
         <View style={styles.topCenter}>
           {folder ? (
@@ -696,14 +703,61 @@ export default function ImportedAudioPlayerScreen() {
         </View>
       ) : (
         <>
-          {/* Audio Player Stage */}
-          <View style={styles.stage}>
+          {/* Deep Space Aurora Audio Stage Card */}
+          <View
+            style={[
+              styles.stage,
+              displayMode === "blind" && styles.stageBlind,
+              loopActive && styles.stageLoop
+            ]}
+          >
+            <LuminousDotField
+              accent={displayMode === "blind" ? "indigo" : loopActive ? "amber" : "emerald"}
+              height={265}
+            />
+
+            {/* 声波光点矩阵舞台顶部状态 + 14×5 动态波点矩阵 */}
+            <View style={styles.stageHeaderRow}>
+              <View style={styles.stageModeBadge}>
+                <MiniWaveDots
+                  color={
+                    displayMode === "blind"
+                      ? "#818CF8"
+                      : loopActive
+                        ? "#FBBF24"
+                        : "#34D399"
+                  }
+                  height={10}
+                  playing={isPlaying}
+                />
+                <Text style={styles.stageModeText}>
+                  {loopActive
+                    ? "单句精听循环"
+                    : displayMode === "blind"
+                      ? "盲听专注模式"
+                      : displayMode === "target"
+                        ? "仅原文精听"
+                        : "双语声波精听"}
+                </Text>
+              </View>
+              <Text style={styles.stageRatePill}>{rate}x</Text>
+            </View>
+
+            <View style={styles.visualizerWrap}>
+              <AcousticDotVisualizer
+                mode={loopActive ? "loop" : displayMode}
+                playing={isPlaying}
+              />
+            </View>
+
             <View style={styles.sliderRow}>
               <Text style={styles.clock}>{formatClock(currentTime)}</Text>
               <Slider
-                maximumTrackTintColor={colors.border}
+                maximumTrackTintColor="rgba(148, 163, 184, 0.24)"
                 maximumValue={duration > 0 ? duration : 1}
-                minimumTrackTintColor={colors.brand500}
+                minimumTrackTintColor={
+                  displayMode === "blind" ? "#818CF8" : loopActive ? "#FBBF24" : "#34D399"
+                }
                 minimumValue={0}
                 onSlidingComplete={(val) => {
                   setSeeking(false);
@@ -712,7 +766,9 @@ export default function ImportedAudioPlayerScreen() {
                 onSlidingStart={() => setSeeking(true)}
                 onValueChange={(val) => setSeekPreview(val)}
                 style={styles.slider}
-                thumbTintColor={colors.brand500}
+                thumbTintColor={
+                  displayMode === "blind" ? "#C7D2FE" : loopActive ? "#FDE68A" : "#6EE7B7"
+                }
                 value={Math.min(currentTime, duration > 0 ? duration : 1)}
               />
               <Text style={styles.clockRight}>{formatClock(duration)}</Text>
@@ -722,29 +778,47 @@ export default function ImportedAudioPlayerScreen() {
               <Pressable
                 disabled={!prevTrack}
                 onPress={() => prevTrack && openSibling(prevTrack, isPlaying)}
-                style={[styles.smallCtrl, !prevTrack && styles.ctrlDisabled]}
+                style={({ pressed }) => [
+                  styles.smallCtrl,
+                  !prevTrack && styles.ctrlDisabled,
+                  pressed && styles.ctrlPressed
+                ]}
               >
-                <Text style={styles.smallCtrlText}>上一曲</Text>
+                <AppIcon color={colors.textSecondary} name="prev" size={18} />
               </Pressable>
 
-              <Pressable onPress={() => jumpBy(-5)} style={styles.stepBtn}>
+              <Pressable
+                onPress={() => jumpBy(-5)}
+                style={({ pressed }) => [styles.stepBtn, pressed && styles.ctrlPressed]}
+              >
+                <AppIcon color={colors.text} name="rewind5" size={16} />
                 <Text style={styles.stepText}>-5s</Text>
               </Pressable>
 
-              <Pressable onPress={togglePlay} style={styles.playBtn}>
-                <Text style={styles.playIcon}>{isPlaying ? "⏸" : "▶"}</Text>
-              </Pressable>
+              <PulsePlayButton
+                onPress={togglePlay}
+                playing={isPlaying}
+                size={50}
+              />
 
-              <Pressable onPress={() => jumpBy(5)} style={styles.stepBtn}>
+              <Pressable
+                onPress={() => jumpBy(5)}
+                style={({ pressed }) => [styles.stepBtn, pressed && styles.ctrlPressed]}
+              >
                 <Text style={styles.stepText}>+5s</Text>
+                <AppIcon color={colors.text} name="forward5" size={16} />
               </Pressable>
 
               <Pressable
                 disabled={!nextTrack}
                 onPress={() => nextTrack && openSibling(nextTrack, isPlaying)}
-                style={[styles.smallCtrl, !nextTrack && styles.ctrlDisabled]}
+                style={({ pressed }) => [
+                  styles.smallCtrl,
+                  !nextTrack && styles.ctrlDisabled,
+                  pressed && styles.ctrlPressed
+                ]}
               >
-                <Text style={styles.smallCtrlText}>下一曲</Text>
+                <AppIcon color={colors.textSecondary} name="next" size={18} />
               </Pressable>
             </View>
 
@@ -1093,69 +1167,131 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.borderSubtle
   },
-  backBtn: { width: 32, alignItems: "center" },
-  backIcon: { fontSize: 28, color: colors.text, lineHeight: 30 },
+  backBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "rgba(255,255,255,0.06)",
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    alignItems: "center",
+    justifyContent: "center"
+  },
   topCenter: { flex: 1, minWidth: 0 },
   folderTag: { fontSize: 11, fontWeight: "700", color: colors.brand600 },
   topTitle: { fontSize: 15, fontWeight: "700", color: colors.text },
   importSubBtn: {
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 6,
     borderRadius: radius.pill,
-    backgroundColor: colors.brand50
+    backgroundColor: colors.brand50,
+    borderWidth: 1,
+    borderColor: "rgba(52, 211, 153, 0.28)"
   },
   importSubBtnText: { fontSize: 11.5, fontWeight: "700", color: colors.brand700 },
   center: { flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 24 },
   hint: { fontSize: 13, color: colors.textTertiary },
   errorText: { fontSize: 14, color: colors.danger, textAlign: "center" },
   stage: {
-    backgroundColor: colors.bg,
+    marginHorizontal: spacing.md,
+    marginTop: spacing.sm,
+    borderRadius: radius.xl,
+    backgroundColor: "#0E182D",
+    borderWidth: 1,
+    borderColor: "rgba(52, 211, 153, 0.26)",
     paddingHorizontal: spacing.lg,
-    paddingTop: spacing.sm,
+    paddingTop: spacing.md,
     paddingBottom: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle
+    overflow: "hidden"
   },
-  sliderRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  stageBlind: {
+    borderColor: "rgba(129, 140, 248, 0.34)"
+  },
+  stageLoop: {
+    borderColor: "rgba(251, 191, 36, 0.36)"
+  },
+  stageHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 6
+  },
+  stageModeBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 3.5,
+    borderRadius: radius.pill,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.10)"
+  },
+  stageModeText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: colors.textSecondary
+  },
+  stageRatePill: {
+    fontSize: 11,
+    fontWeight: "800",
+    color: colors.brand700,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: colors.brand50,
+    fontVariant: ["tabular-nums"]
+  },
+  visualizerWrap: {
+    marginVertical: 2
+  },
+  sliderRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2 },
   slider: { flex: 1, height: 32 },
-  clock: { width: 38, fontSize: 11, fontWeight: "700", color: colors.brand700 },
+  clock: {
+    width: 38,
+    fontSize: 11,
+    fontWeight: "700",
+    color: colors.brand700,
+    fontVariant: ["tabular-nums"]
+  },
   clockRight: {
     width: 38,
     fontSize: 11,
     fontWeight: "600",
     color: colors.textTertiary,
-    textAlign: "right"
+    textAlign: "right",
+    fontVariant: ["tabular-nums"]
   },
   transportRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    marginTop: 4
+    marginTop: 6
   },
   smallCtrl: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceMuted
-  },
-  smallCtrlText: { fontSize: 11.5, fontWeight: "600", color: colors.textSecondary },
-  ctrlDisabled: { opacity: 0.4 },
-  stepBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceMuted
-  },
-  stepText: { fontSize: 12.5, fontWeight: "700", color: colors.text },
-  playBtn: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: colors.brand500,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    borderWidth: 1,
+    borderColor: colors.border,
     alignItems: "center",
     justifyContent: "center"
   },
-  playIcon: { fontSize: 18, color: "#fff" },
+  ctrlDisabled: { opacity: 0.35 },
+  ctrlPressed: { transform: [{ scale: 0.93 }], opacity: 0.85 },
+  stepBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    borderWidth: 1,
+    borderColor: colors.border
+  },
+  stepText: { fontSize: 12, fontWeight: "700", color: colors.text },
   chipRow: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -1164,12 +1300,17 @@ const styles = StyleSheet.create({
     marginTop: 12
   },
   chip: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5.5,
     borderRadius: radius.pill,
-    backgroundColor: colors.surfaceMuted
+    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    borderWidth: 1,
+    borderColor: "rgba(148, 163, 184, 0.16)"
   },
-  chipOn: { backgroundColor: colors.brand50 },
+  chipOn: {
+    backgroundColor: colors.brand50,
+    borderColor: "rgba(52, 211, 153, 0.38)"
+  },
   chipText: { fontSize: 11.5, fontWeight: "700", color: colors.textTertiary },
   chipTextOn: { color: colors.brand700 },
   genBanner: {
@@ -1246,13 +1387,13 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.borderSubtle,
-    backgroundColor: colors.bg,
+    backgroundColor: colors.surface,
     padding: spacing.md,
     gap: 8
   },
   cueCardActive: {
-    borderColor: colors.brand500,
-    backgroundColor: colors.brand50
+    borderColor: "rgba(52, 211, 153, 0.44)",
+    backgroundColor: "rgba(16, 185, 129, 0.14)"
   },
   cueHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   timePill: {
@@ -1271,16 +1412,18 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.surfaceMuted
   },
-  cueSmallBtnActive: { backgroundColor: colors.brand600 },
+  cueSmallBtnActive: { backgroundColor: colors.brand500 },
   cueSmallBtnText: { fontSize: 10.5, fontWeight: "600", color: colors.textSecondary },
   cueSmallBtnTextActive: { color: "#fff" },
   blindMask: {
     borderRadius: radius.sm,
-    backgroundColor: colors.surfaceMuted,
+    backgroundColor: "rgba(129, 140, 248, 0.10)",
+    borderWidth: 1,
+    borderColor: "rgba(129, 140, 248, 0.26)",
     paddingHorizontal: 12,
     paddingVertical: 12
   },
-  blindMaskText: { fontSize: 13, color: colors.textTertiary },
+  blindMaskText: { fontSize: 13, color: "#C7D2FE" },
   wordsWrap: { flexDirection: "row", flexWrap: "wrap", alignItems: "baseline" },
   wordText: { fontSize: 16, lineHeight: 25, fontWeight: "500", color: colors.text },
   wordTextActive: { color: colors.brand700, fontWeight: "600" },

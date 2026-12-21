@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-17 23:12
+// Timestamp: 2026-12-21 11:39
 import { memo, useMemo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
@@ -101,6 +101,7 @@ export const TranscriptRow = memo(function TranscriptRow({
   return (
     <Pressable onPress={() => onSeek(start)} style={[styles.row, active && styles.rowActive]}>
       <View style={styles.content}>
+        {active ? <View style={styles.activeDot} /> : null}
         <View style={styles.textColumn}>
           <Text style={[styles.text, active && styles.textActive]}>
             {segments.map((seg, index) => {
@@ -193,10 +194,26 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
     borderRadius: radius.md,
-    marginHorizontal: spacing.md
+    marginHorizontal: spacing.md,
+    marginBottom: 4,
+    borderWidth: 1,
+    borderColor: "transparent"
   },
   rowActive: {
-    backgroundColor: colors.brand50
+    backgroundColor: "rgba(16, 185, 129, 0.13)",
+    borderColor: "rgba(52, 211, 153, 0.40)"
+  },
+  activeDot: {
+    marginTop: 11,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: colors.brand600,
+    shadowColor: colors.brand500,
+    shadowOpacity: 0.9,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 0 },
+    elevation: 4
   },
   content: {
     flexDirection: "row",
@@ -219,15 +236,15 @@ const styles = StyleSheet.create({
     color: colors.text
   },
   phraseHighlight: {
-    color: "#B45309",
-    backgroundColor: "rgba(251, 191, 36, 0.16)",
+    color: "#FBBF24",
+    backgroundColor: "rgba(245, 158, 11, 0.16)",
     fontWeight: "700",
     textDecorationLine: "underline",
-    textDecorationColor: "rgba(217, 119, 6, 0.55)"
+    textDecorationColor: "rgba(251, 191, 36, 0.6)"
   },
   phraseHighlightActive: {
-    color: "#92400E",
-    backgroundColor: "rgba(251, 191, 36, 0.28)",
+    color: "#FDE68A",
+    backgroundColor: "rgba(245, 158, 11, 0.28)",
     fontWeight: "700"
   },
   translation: {
@@ -253,19 +270,19 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: radius.pill,
-    backgroundColor: "#FEF3C7",
+    backgroundColor: "rgba(245, 158, 11, 0.14)",
     borderWidth: 1,
-    borderColor: "#FDE68A"
+    borderColor: "rgba(251, 191, 36, 0.30)"
   },
   collocationChipActive: {
-    backgroundColor: "#FDE68A",
-    borderColor: "#F59E0B"
+    backgroundColor: "rgba(245, 158, 11, 0.24)",
+    borderColor: "rgba(251, 191, 36, 0.55)"
   },
   collocationBadge: {
     fontSize: 10,
     fontWeight: "800",
-    color: "#92400E",
-    backgroundColor: "rgba(217, 119, 6, 0.16)",
+    color: "#FDE68A",
+    backgroundColor: "rgba(245, 158, 11, 0.28)",
     paddingHorizontal: 5,
     paddingVertical: 1,
     borderRadius: 4,
@@ -274,12 +291,12 @@ const styles = StyleSheet.create({
   collocationLemma: {
     fontSize: 12,
     fontWeight: "700",
-    color: "#78350F"
+    color: "#FEF3C7"
   },
   collocationZh: {
     fontSize: 11.5,
     fontWeight: "500",
-    color: "#92400E",
+    color: "#FDE68A",
     maxWidth: 130
   },
   phraseButton: {
@@ -287,13 +304,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: radius.pill,
-    backgroundColor: "#FEF3C7",
+    backgroundColor: "rgba(245, 158, 11, 0.18)",
     borderWidth: 1,
-    borderColor: "#F59E0B"
+    borderColor: "rgba(251, 191, 36, 0.45)"
   },
   phraseButtonText: {
     fontSize: 10.5,
     fontWeight: "700",
-    color: "#92400E"
+    color: "#FDE68A"
   }
 });

@@ -1170,13 +1170,15 @@ const styles = StyleSheet.create({
   extrasToggleText: { fontSize: 11, fontWeight: "600", color: colors.brand700 },
   extrasPanel: { gap: 6 },
   correctionBox: {
-    backgroundColor: "#FFFBEB",
+    backgroundColor: colors.amber50,
     borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(251, 191, 36, 0.32)",
     padding: spacing.sm,
     gap: 3
   },
-  correctionLabel: { fontSize: 10, fontWeight: "700", color: "#B45309" },
-  correctionText: { fontSize: 11.5, lineHeight: 17, color: "#92400E" },
+  correctionLabel: { fontSize: 10, fontWeight: "700", color: colors.amber700 },
+  correctionText: { fontSize: 11.5, lineHeight: 17, color: "#FDE68A" },
   wordsRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   wordChip: {
     paddingHorizontal: 9,

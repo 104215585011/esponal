@@ -1,6 +1,22 @@
-// Timestamp: 2026-12-15 13:52
-import { useMemo } from "react";
-import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
+// Timestamp: 2026-12-21 13:28
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  type GestureResponderEvent,
+  Image,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions
+} from "react-native";
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withTiming
+} from "react-native-reanimated";
 import Slider from "@react-native-community/slider";
 import { usePathname, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -8,6 +24,8 @@ import YoutubePlayer from "react-native-youtube-iframe";
 
 import { getProxiedCoverUrl } from "@/api/podcasts";
 import { formatClock } from "@/api/watch";
+import { AppIcon } from "@/components/AppIcon";
+import { MiniWaveDots, PulsePlayButton } from "@/components/LuminousEffects";
 import { useBackgroundMedia } from "@/context/BackgroundMediaContext";
 import { colors, radius } from "@/theme";
 
@@ -55,12 +73,43 @@ export function GlobalMediaHost() {
     watchOverlay,
     toggleVideoPlay,
     setVideoCurrentTime,
+    seekVideoTo,
     reloadVideo,
     handleVideoStateChange,
     handleVideoReady,
     handleVideoFailure,
     closeVideo
   } = useBackgroundMedia();
+
+  // 视频画面单击暂停/播放 + 双击左右 -5s/+5s 快退快进（带发光波纹反馈）
+  const lastTapRef = useRef<{ time: number; side: "left" | "right" | "center" }>({
+    time: 0,
+    side: "center"
+  });
+  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekAccumRef = useRef<{ side: "left" | "right"; delta: number; time: number }>({
+    side: "right",
+    delta: 0,
+    time: 0
+  });
+  const [seekBadge, setSeekBadge] = useState<{ side: "left" | "right"; label: string } | null>(
+    null
+  );
+  const seekRippleOpacity = useSharedValue(0);
+  const seekRippleScale = useSharedValue(0.82);
+
+  useEffect(() => {
+    return () => {
+      if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+      if (seekClearTimerRef.current) clearTimeout(seekClearTimerRef.current);
+    };
+  }, []);
+
+  const seekBadgeAnimStyle = useAnimatedStyle(() => ({
+    opacity: seekRippleOpacity.value,
+    transform: [{ scale: seekRippleScale.value }]
+  }));
 
   const isWatchRoute = pathname.startsWith("/watch/");
   const isPodcastRoute = pathname.startsWith("/listening/podcast");
@@ -126,6 +175,89 @@ export function GlobalMediaHost() {
   };
 
   const fsSliderMax = videoDuration > 0 ? videoDuration : 1;
+
+  const triggerStageSeek = (side: "left" | "right") => {
+    const now = Date.now();
+    const step = side === "left" ? -5 : 5;
+    const isStreak =
+      seekAccumRef.current.side === side && now - seekAccumRef.current.time < 650;
+    const totalDelta = isStreak ? seekAccumRef.current.delta + step : step;
+    seekAccumRef.current = { side, delta: totalDelta, time: now };
+
+    const rawNext = videoCurrentTime + step;
+    const clamped =
+      videoDuration > 0
+        ? Math.max(0, Math.min(videoDuration - 0.5, rawNext))
+        : Math.max(0, rawNext);
+
+    if (watchOverlay) {
+      watchOverlay.onSeek(clamped);
+    } else {
+      seekVideoTo(clamped);
+    }
+
+    setSeekBadge({
+      side,
+      label: totalDelta > 0 ? `+${totalDelta}s` : `${totalDelta}s`
+    });
+    seekRippleOpacity.value = withSequence(
+      withTiming(1, { duration: 110, easing: Easing.out(Easing.cubic) }),
+      withTiming(0, { duration: 520, easing: Easing.in(Easing.quad) })
+    );
+    seekRippleScale.value = withSequence(
+      withTiming(1.06, { duration: 140, easing: Easing.out(Easing.back(1.4)) }),
+      withTiming(0.94, { duration: 480, easing: Easing.out(Easing.quad) })
+    );
+    if (seekClearTimerRef.current) clearTimeout(seekClearTimerRef.current);
+    seekClearTimerRef.current = setTimeout(() => {
+      setSeekBadge(null);
+    }, 660);
+  };
+
+  const handleStageTap = (e: GestureResponderEvent) => {
+    const stageW = videoFullscreen ? fsFit.w : width;
+    const tapX = e.nativeEvent.locationX;
+    const side: "left" | "right" | "center" =
+      tapX < stageW * 0.36 ? "left" : tapX > stageW * 0.64 ? "right" : "center";
+    const now = Date.now();
+
+    if (
+      (side === "left" || side === "right") &&
+      lastTapRef.current.side === side &&
+      now - lastTapRef.current.time < 290
+    ) {
+      if (singleTapTimerRef.current) {
+        clearTimeout(singleTapTimerRef.current);
+        singleTapTimerRef.current = null;
+      }
+      lastTapRef.current = { time: now, side };
+      triggerStageSeek(side);
+      return;
+    }
+
+    lastTapRef.current = { time: now, side };
+    if (singleTapTimerRef.current) {
+      clearTimeout(singleTapTimerRef.current);
+      singleTapTimerRef.current = null;
+    }
+
+    const doToggle = () => {
+      if (watchOverlay) {
+        watchOverlay.onTogglePlay();
+      } else {
+        toggleVideoPlay();
+      }
+    };
+
+    if (side === "center") {
+      doToggle();
+    } else {
+      singleTapTimerRef.current = setTimeout(() => {
+        singleTapTimerRef.current = null;
+        doToggle();
+      }, 220);
+    }
+  };
 
   return (
     <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
@@ -216,12 +348,27 @@ export function GlobalMediaHost() {
             />
 
             {showVideoStage ? (
-              <Pressable
-                onPress={() =>
-                  watchOverlay ? watchOverlay.onTogglePlay() : toggleVideoPlay()
-                }
-                style={StyleSheet.absoluteFill}
-              />
+              <Pressable onPress={handleStageTap} style={StyleSheet.absoluteFill}>
+                {seekBadge ? (
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      styles.seekRippleZone,
+                      seekBadge.side === "left" ? styles.seekRippleLeft : styles.seekRippleRight,
+                      seekBadgeAnimStyle
+                    ]}
+                  >
+                    <View style={styles.seekRipplePill}>
+                      <AppIcon
+                        color="#6EE7B7"
+                        name={seekBadge.side === "left" ? "rewind5" : "forward5"}
+                        size={18}
+                      />
+                      <Text style={styles.seekRippleText}>{seekBadge.label}</Text>
+                    </View>
+                  </Animated.View>
+                ) : null}
+              </Pressable>
             ) : (
               <Pressable onPress={returnToVideoScreen} style={StyleSheet.absoluteFill}>
                 <View style={styles.pipExpandPill}>
@@ -258,7 +405,8 @@ export function GlobalMediaHost() {
                   onPress={watchOverlay.onExitFullscreen}
                   style={[styles.fsExitButton, { top: insets.top + 8, right: 16 }]}
                 >
-                  <Text style={styles.fsExitText}>✕ 退出全屏</Text>
+                  <AppIcon color="#F8FAFC" name="fullscreenExit" size={15} />
+                  <Text style={styles.fsExitText}>退出全屏</Text>
                 </Pressable>
 
                 {videoError ? (
@@ -276,9 +424,9 @@ export function GlobalMediaHost() {
                 <View style={[styles.fsBottomBar, { paddingBottom: Math.max(insets.bottom, 10) }]}>
                   <Text style={styles.fsTimeText}>{formatClock(videoCurrentTime)}</Text>
                   <Slider
-                    maximumTrackTintColor="rgba(255,255,255,0.3)"
+                    maximumTrackTintColor="rgba(148,163,184,0.3)"
                     maximumValue={fsSliderMax}
-                    minimumTrackTintColor={colors.brand500}
+                    minimumTrackTintColor="#34D399"
                     minimumValue={0}
                     onSlidingComplete={(value) => {
                       seekingVideoRef.current = false;
@@ -292,13 +440,16 @@ export function GlobalMediaHost() {
                     }}
                     step={0}
                     style={styles.fsSlider}
-                    thumbTintColor={colors.brand500}
+                    thumbTintColor="#6EE7B7"
                     value={fsSliderMax > 0 ? Math.min(videoCurrentTime, fsSliderMax) : 0}
                   />
                   <Text style={styles.fsTimeText}>{formatClock(videoDuration)}</Text>
-                  <Pressable onPress={watchOverlay.onTogglePlay} style={styles.fsPlayButton}>
-                    <Text style={styles.fsPlayIcon}>{videoPlaying ? "⏸" : "▶"}</Text>
-                  </Pressable>
+                  <PulsePlayButton
+                    loading={videoRecovering}
+                    onPress={watchOverlay.onTogglePlay}
+                    playing={videoPlaying}
+                    size={38}
+                  />
                 </View>
               </>
             ) : (
@@ -307,14 +458,14 @@ export function GlobalMediaHost() {
                   onPress={watchOverlay.onBack}
                   style={[styles.backButton, { top: insets.top + 8 }]}
                 >
-                  <Text style={styles.backIcon}>‹</Text>
+                  <AppIcon color="#F8FAFC" name="back" size={20} />
                 </Pressable>
 
                 <Pressable
                   onPress={watchOverlay.onEnterFullscreen}
                   style={[styles.fsEnterButton, { top: insets.top + 8, right: 12 }]}
                 >
-                  <Text style={styles.fsEnterIcon}>⛶</Text>
+                  <AppIcon color="#F8FAFC" name="fullscreen" size={18} />
                 </Pressable>
 
                 <Pressable
@@ -322,9 +473,11 @@ export function GlobalMediaHost() {
                   onPress={watchOverlay.onDownloadSubtitles}
                   style={[styles.fsEnterButton, { top: insets.top + 52, right: 12 }]}
                 >
-                  <Text style={styles.fsEnterIcon}>
-                    {watchOverlay.downloadRunning ? "…" : "⬇"}
-                  </Text>
+                  {watchOverlay.downloadRunning ? (
+                    <ActivityIndicator color="#6EE7B7" size="small" />
+                  ) : (
+                    <AppIcon color="#F8FAFC" name="download" size={17} />
+                  )}
                 </Pressable>
               </>
             )
@@ -333,6 +486,7 @@ export function GlobalMediaHost() {
           {/* 悬浮 PiP 底部控制条 */}
           {showVideoPip ? (
             <View style={styles.pipFooter}>
+              <MiniWaveDots color="#34D399" height={10} playing={videoPlaying} />
               <Pressable onPress={returnToVideoScreen} style={styles.pipTitleWrap}>
                 <Text numberOfLines={1} style={styles.pipTitle}>
                   {activeVideo.title}
@@ -345,12 +499,14 @@ export function GlobalMediaHost() {
                 }}
                 style={styles.pipIconBtn}
               >
-                <Text style={styles.pipIconText}>
-                  {videoRecovering ? "…" : videoPlaying ? "⏸" : "▶"}
-                </Text>
+                <AppIcon
+                  color="#F8FAFC"
+                  name={videoRecovering ? "refresh" : videoPlaying ? "pause" : "play"}
+                  size={13}
+                />
               </Pressable>
               <Pressable hitSlop={6} onPress={closeVideo} style={styles.pipIconBtn}>
-                <Text style={styles.pipIconText}>✕</Text>
+                <AppIcon color="#CBD5E1" name="close" size={12} />
               </Pressable>
             </View>
           ) : null}
@@ -365,18 +521,23 @@ export function GlobalMediaHost() {
               <Image source={{ uri: podCoverProxied }} style={styles.podCover} />
             ) : (
               <View style={styles.podCoverFallback}>
-                <Text style={styles.podCoverIcon}>🎧</Text>
+                <AppIcon color="#6EE7B7" name="headphones" size={20} />
               </View>
             )}
             <View style={styles.podTextCol}>
               <Text numberOfLines={1} style={styles.podTitle}>
                 {activePodcast.title}
               </Text>
-              <Text numberOfLines={1} style={styles.podMeta}>
-                {podcastStatus.playing ? "● 后台播 · " : "已暂停 · "}
-                {activePodcast.showTitle} · {formatPodcastClock(podCurrent)}
-                {podDuration > 0 ? ` / ${formatPodcastClock(podDuration)}` : ""}
-              </Text>
+              <View style={styles.podMetaRow}>
+                {podcastStatus.playing ? (
+                  <MiniWaveDots color="#34D399" height={9} playing />
+                ) : null}
+                <Text numberOfLines={1} style={styles.podMeta}>
+                  {podcastStatus.playing ? "后台播 · " : "已暂停 · "}
+                  {activePodcast.showTitle} · {formatPodcastClock(podCurrent)}
+                  {podDuration > 0 ? ` / ${formatPodcastClock(podDuration)}` : ""}
+                </Text>
+              </View>
             </View>
           </Pressable>
 
@@ -385,10 +546,14 @@ export function GlobalMediaHost() {
               <Text style={styles.podSeekText}>-15s</Text>
             </Pressable>
             <Pressable hitSlop={4} onPress={togglePodcastPlay} style={styles.podPlayBtn}>
-              <Text style={styles.podPlayIcon}>{podcastStatus.playing ? "⏸" : "▶"}</Text>
+              <AppIcon
+                color="#FFFFFF"
+                name={podcastStatus.playing ? "pause" : "play"}
+                size={16}
+              />
             </Pressable>
             <Pressable hitSlop={6} onPress={closePodcast} style={styles.podCloseBtn}>
-              <Text style={styles.podCloseText}>✕</Text>
+              <AppIcon color="#94A3B8" name="close" size={14} />
             </Pressable>
           </View>
 
@@ -419,25 +584,63 @@ const styles = StyleSheet.create({
   videoPipCard: {
     position: "absolute",
     right: 12,
-    borderRadius: 14,
+    borderRadius: 16,
     overflow: "hidden",
-    backgroundColor: "#0F172A",
+    backgroundColor: "#0E172A",
     borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.18)",
-    shadowColor: "#000",
+    borderColor: "rgba(52, 211, 153, 0.32)",
+    shadowColor: "#10B981",
     shadowOpacity: 0.28,
-    shadowRadius: 12,
+    shadowRadius: 14,
     shadowOffset: { width: 0, height: 6 },
     elevation: 10,
     zIndex: 45
+  },
+  seekRippleZone: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    width: "44%",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(16, 185, 129, 0.16)"
+  },
+  seekRippleLeft: {
+    left: 0,
+    borderTopRightRadius: 80,
+    borderBottomRightRadius: 80
+  },
+  seekRippleRight: {
+    right: 0,
+    borderTopLeftRadius: 80,
+    borderBottomLeftRadius: 80
+  },
+  seekRipplePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: "rgba(8, 13, 26, 0.78)",
+    borderWidth: 1,
+    borderColor: "rgba(52, 211, 153, 0.45)"
+  },
+  seekRippleText: {
+    fontSize: 13.5,
+    fontWeight: "800",
+    color: "#6EE7B7",
+    fontVariant: ["tabular-nums"]
   },
   pipExpandPill: {
     position: "absolute",
     top: 6,
     left: 6,
-    backgroundColor: "rgba(15,23,42,0.72)",
-    paddingHorizontal: 7,
-    paddingVertical: 2,
+    backgroundColor: "rgba(8, 13, 26, 0.78)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.16)",
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
     borderRadius: radius.pill
   },
   pipExpandText: {
@@ -446,12 +649,12 @@ const styles = StyleSheet.create({
     color: "#F8FAFC"
   },
   pipFooter: {
-    height: 30,
+    height: 32,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 8,
     gap: 6,
-    backgroundColor: "#0F172A"
+    backgroundColor: "#0E172A"
   },
   pipTitleWrap: {
     flex: 1
@@ -462,64 +665,56 @@ const styles = StyleSheet.create({
     color: "#E2E8F0"
   },
   pipIconBtn: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(255,255,255,0.12)"
-  },
-  pipIconText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: "#FFFFFF"
+    backgroundColor: "rgba(255,255,255,0.10)"
   },
 
   backButton: {
     position: "absolute",
     left: 12,
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: "rgba(0,0,0,0.45)",
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: "rgba(8, 13, 26, 0.62)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.18)",
     alignItems: "center",
     justifyContent: "center",
     zIndex: 35
-  },
-  backIcon: {
-    marginTop: -3,
-    fontSize: 26,
-    lineHeight: 30,
-    color: "#fff",
-    fontWeight: "300"
   },
   fsEnterButton: {
     position: "absolute",
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: "rgba(0,0,0,0.45)",
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: "rgba(8, 13, 26, 0.62)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.18)",
     alignItems: "center",
     justifyContent: "center",
     zIndex: 35
   },
-  fsEnterIcon: {
-    fontSize: 16,
-    color: "#fff",
-    marginTop: 1
-  },
   fsExitButton: {
     position: "absolute",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: radius.pill,
-    backgroundColor: "rgba(0,0,0,0.55)",
+    backgroundColor: "rgba(8, 13, 26, 0.72)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.18)",
     zIndex: 55
   },
   fsExitText: {
     fontSize: 12.5,
     fontWeight: "700",
-    color: "#fff"
+    color: "#F8FAFC"
   },
   fsErrorRow: {
     position: "absolute",
@@ -531,10 +726,10 @@ const styles = StyleSheet.create({
   fsErrorText: {
     fontSize: 12,
     color: "#FCA5A5",
-    backgroundColor: "rgba(0,0,0,0.68)",
-    paddingHorizontal: 8,
+    backgroundColor: "rgba(8, 13, 26, 0.76)",
+    paddingHorizontal: 9,
     paddingVertical: 4,
-    borderRadius: 6
+    borderRadius: 8
   },
   fsReloadBtn: {
     backgroundColor: colors.brand500,
@@ -553,7 +748,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: "rgba(0,0,0,0.58)",
+    backgroundColor: "rgba(8, 13, 26, 0.72)",
     alignItems: "center",
     justifyContent: "center",
     paddingHorizontal: 20,
@@ -569,13 +764,15 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: 24,
     right: 24,
-    bottom: 62,
+    bottom: 66,
     alignItems: "center",
     gap: 3,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 10,
-    backgroundColor: "rgba(0,0,0,0.62)",
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 12,
+    backgroundColor: "rgba(8, 13, 26, 0.78)",
+    borderWidth: 1,
+    borderColor: "rgba(52, 211, 153, 0.24)",
     zIndex: 52
   },
   fsCaptionEs: {
@@ -586,7 +783,7 @@ const styles = StyleSheet.create({
   },
   fsCaptionZh: {
     fontSize: 13.5,
-    color: "#E2E8F0",
+    color: "#CBD5E1",
     textAlign: "center"
   },
   fsBottomBar: {
@@ -598,12 +795,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10,
     paddingHorizontal: 16,
-    paddingTop: 8,
-    backgroundColor: "rgba(0,0,0,0.55)",
+    paddingTop: 10,
+    backgroundColor: "rgba(8, 13, 26, 0.80)",
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255,255,255,0.10)",
     zIndex: 55
   },
   fsTimeText: {
     fontSize: 11.5,
+    fontWeight: "700",
     color: "#E2E8F0",
     fontVariant: ["tabular-nums"]
   },
@@ -611,38 +811,26 @@ const styles = StyleSheet.create({
     flex: 1,
     height: 30
   },
-  fsPlayButton: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: colors.brand500,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  fsPlayIcon: {
-    fontSize: 14,
-    color: "#fff"
-  },
 
   podcastBarWrap: {
     position: "absolute",
     left: 12,
     right: 12,
-    height: 64,
-    borderRadius: 16,
-    backgroundColor: "#0F172A",
+    height: 66,
+    borderRadius: 18,
+    backgroundColor: "#0E172A",
     borderWidth: 1,
-    borderColor: "#1E293B",
+    borderColor: "rgba(52, 211, 153, 0.28)",
     paddingHorizontal: 10,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     overflow: "hidden",
-    shadowColor: "#000",
+    shadowColor: "#10B981",
     shadowOpacity: 0.22,
-    shadowRadius: 14,
+    shadowRadius: 16,
     shadowOffset: { width: 0, height: 6 },
-    elevation: 8,
+    elevation: 9,
     zIndex: 40
   },
   podcastBarMain: {
@@ -655,30 +843,37 @@ const styles = StyleSheet.create({
   podCover: {
     width: 44,
     height: 44,
-    borderRadius: 10,
-    backgroundColor: "#1E293B"
+    borderRadius: 12,
+    backgroundColor: "#16213A",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.10)"
   },
   podCoverFallback: {
     width: 44,
     height: 44,
-    borderRadius: 10,
-    backgroundColor: "#1E293B",
+    borderRadius: 12,
+    backgroundColor: "rgba(16, 185, 129, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(52, 211, 153, 0.28)",
     alignItems: "center",
     justifyContent: "center"
   },
-  podCoverIcon: {
-    fontSize: 20
-  },
   podTextCol: {
     flex: 1,
-    gap: 2
+    gap: 3
   },
   podTitle: {
     fontSize: 13.5,
     fontWeight: "700",
     color: "#F8FAFC"
   },
+  podMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5
+  },
   podMeta: {
+    flex: 1,
     fontSize: 11,
     fontWeight: "500",
     color: "#94A3B8"
@@ -689,10 +884,12 @@ const styles = StyleSheet.create({
     gap: 8
   },
   podSeekBtn: {
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 5,
     borderRadius: radius.pill,
-    backgroundColor: "#1E293B"
+    backgroundColor: "rgba(255,255,255,0.08)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.10)"
   },
   podSeekText: {
     fontSize: 11,
@@ -700,17 +897,17 @@ const styles = StyleSheet.create({
     color: "#CBD5E1"
   },
   podPlayBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     backgroundColor: colors.brand500,
     alignItems: "center",
-    justifyContent: "center"
-  },
-  podPlayIcon: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#FFFFFF"
+    justifyContent: "center",
+    shadowColor: "#10B981",
+    shadowOpacity: 0.45,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 4
   },
   podCloseBtn: {
     width: 24,
@@ -719,21 +916,16 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center"
   },
-  podCloseText: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#94A3B8"
-  },
   podProgressTrack: {
     position: "absolute",
     left: 0,
     right: 0,
     bottom: 0,
-    height: 2.5,
-    backgroundColor: "#1E293B"
+    height: 3,
+    backgroundColor: "rgba(148, 163, 184, 0.16)"
   },
   podProgressFill: {
-    height: 2.5,
-    backgroundColor: colors.brand500
+    height: 3,
+    backgroundColor: "#34D399"
   }
 });

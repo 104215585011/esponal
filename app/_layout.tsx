@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-16 09:20
+// Timestamp: 2026-12-21 11:34
 import { useEffect, useState } from "react";
 import { ActivityIndicator, StyleSheet, View } from "react-native";
 import { Stack, useRouter, useSegments } from "expo-router";
@@ -26,7 +26,7 @@ export default function RootLayout() {
     <SafeAreaProvider>
       <AuthProvider>
         <BackgroundMediaProvider>
-          <StatusBar style="dark" />
+          <StatusBar style="light" />
           <RootNavigator />
         </BackgroundMediaProvider>
       </AuthProvider>
@@ -94,8 +94,8 @@ function RootNavigator() {
   }
 
   return (
-    <View style={{ flex: 1 }}>
-      <Stack screenOptions={{ headerShown: false }}>
+    <View style={{ flex: 1, backgroundColor: colors.bg }}>
+      <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.bg } }}>
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="sign-in" options={{ animation: "fade" }} />
       </Stack>

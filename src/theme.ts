@@ -1,37 +1,44 @@
-// Timestamp: 2026-11-13 17:20
+// Timestamp: 2026-12-21 11:34
 
 /**
- * 设计 token —— 与 Web 端保持一致(白底 + brand-500 绿 + 大圆角)。
- * 后续若抽出共享包,这里换成从 packages/theme 导入。
+ * LinguaMind Android 深空极光（Deep Space Aurora）设计 Token
+ * - 统一暗夜深空底色（#080D1A）+ 半透明玻璃卡片 + 翡翠/靛蓝/青色微光
+ * - 所有前景文字与微光底色保持高对比度（WCAG AA+）
  */
 export const colors = {
-  brand50: "#ECFDF5",
-  brand100: "#D1FAE5",
+  brand50: "rgba(16, 185, 129, 0.16)",
+  brand100: "rgba(16, 185, 129, 0.30)",
   brand500: "#10B981",
-  brand600: "#059669",
-  brand700: "#047857",
+  brand600: "#34D399",
+  brand700: "#6EE7B7",
 
-  indigo50: "#EEF2FF",
-  indigo600: "#4F46E5",
-  amber50: "#FFFBEB",
-  amber700: "#B45309",
-  sky50: "#F0F9FF",
-  sky600: "#0284C7",
+  indigo50: "rgba(99, 102, 241, 0.18)",
+  indigo600: "#818CF8",
+  amber50: "rgba(245, 158, 11, 0.16)",
+  amber700: "#FBBF24",
+  sky50: "rgba(14, 165, 233, 0.16)",
+  sky600: "#38BDF8",
 
-  bg: "#FFFFFF",
-  bgSubtle: "#FAF9F6",
-  surface: "#FFFFFF",
-  surfaceMuted: "#F4F4F5",
+  bg: "#080D1A",
+  bgSubtle: "#060A14",
+  surface: "#11192C",
+  surfaceElevated: "#16213A",
+  surfaceMuted: "#1A243C",
 
-  text: "#18181B",
-  textSecondary: "#71717A",
-  textTertiary: "#A1A1AA",
+  text: "#F8FAFC",
+  textSecondary: "#CBD5E1",
+  textTertiary: "#7E8DA8",
 
-  border: "#E4E4E7",
-  borderSubtle: "#F4F4F5",
+  border: "rgba(148, 163, 184, 0.16)",
+  borderSubtle: "rgba(148, 163, 184, 0.10)",
 
-  danger: "#DC2626",
-  dangerBg: "#FEF2F2"
+  glowEmerald: "rgba(16, 185, 129, 0.34)",
+  glowIndigo: "rgba(99, 102, 241, 0.28)",
+  glowCyan: "rgba(56, 189, 248, 0.24)",
+  glowAmber: "rgba(245, 158, 11, 0.28)",
+
+  danger: "#F87171",
+  dangerBg: "rgba(239, 68, 68, 0.18)"
 } as const;
 
 export const radius = {

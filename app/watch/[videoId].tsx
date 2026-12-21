@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-15 13:56
+// Timestamp: 2026-12-21 13:30
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -31,6 +31,8 @@ import {
   type LearningLanguage
 } from "@/lib/preferences";
 import { findActiveCueIndex } from "@/lib/subtitleTiming";
+import { AppIcon } from "@/components/AppIcon";
+import { LuminousDotField, MiniWaveDots, PulsePlayButton } from "@/components/LuminousEffects";
 import { LookupSheet } from "@/components/LookupSheet";
 import { TranscriptRow } from "@/components/TranscriptRow";
 import { VideoDiagnosticsModal } from "@/components/VideoDiagnosticsModal";
@@ -596,8 +598,9 @@ export default function WatchPlayerScreen() {
         </View>
       ) : null}
 
-      {/* 原生控制条:进度条 + 按钮行 */}
+      {/* 原生控制条:深空极光玻璃控制舱（微光波点底纹 + 呼吸光环主播放键 + 双击提示） */}
       <View style={styles.controlWrap}>
+        <LuminousDotField accent={loop ? "amber" : "emerald"} height={156} />
         {/* 字幕下载进度(后台任务,离开页面也不中断) */}
         {thisJob?.running ? (
           <View style={styles.dlBanner}>
@@ -656,9 +659,9 @@ export default function WatchPlayerScreen() {
         <View style={styles.progressRow}>
           <Text style={styles.timeText}>{formatClock(currentTime)}</Text>
           <Slider
-            maximumTrackTintColor={colors.border}
+            maximumTrackTintColor="rgba(148, 163, 184, 0.24)"
             maximumValue={totalDuration > 0 ? totalDuration : 1}
-            minimumTrackTintColor={colors.brand500}
+            minimumTrackTintColor="#34D399"
             minimumValue={0}
             onSlidingComplete={(value) => {
               seekingRef.current = false;
@@ -673,28 +676,34 @@ export default function WatchPlayerScreen() {
             }}
             step={0}
             style={styles.slider}
-            thumbTintColor={colors.brand500}
+            thumbTintColor="#6EE7B7"
             value={totalDuration > 0 ? Math.min(currentTime, totalDuration) : 0}
           />
           <Text style={styles.timeTextRight}>{formatClock(totalDuration)}</Text>
         </View>
 
         <View style={styles.controlBar}>
-          <Pressable onPress={() => stepCue(-1)} style={styles.stepButton} hitSlop={8}>
-            <Text style={styles.stepIcon}>⏮</Text>
+          <Pressable
+            hitSlop={8}
+            onPress={() => stepCue(-1)}
+            style={({ pressed }) => [styles.stepButton, pressed && styles.pressedScale]}
+          >
+            <AppIcon color={colors.text} name="prev" size={18} />
           </Pressable>
+
+          <PulsePlayButton
+            loading={videoRecovering}
+            onPress={toggleVideoPlay}
+            playing={playing}
+            size={46}
+          />
 
           <Pressable
-            onPress={toggleVideoPlay}
-            style={styles.playButton}
+            hitSlop={8}
+            onPress={() => stepCue(1)}
+            style={({ pressed }) => [styles.stepButton, pressed && styles.pressedScale]}
           >
-            <Text style={styles.playIcon}>
-              {videoRecovering ? "…" : playing ? "⏸" : "▶"}
-            </Text>
-          </Pressable>
-
-          <Pressable onPress={() => stepCue(1)} style={styles.stepButton} hitSlop={8}>
-            <Text style={styles.stepIcon}>⏭</Text>
+            <AppIcon color={colors.text} name="next" size={18} />
           </Pressable>
 
           <View style={styles.metaBox}>
@@ -703,6 +712,12 @@ export default function WatchPlayerScreen() {
                 {title}
               </Text>
             ) : null}
+            <View style={styles.metaSubRow}>
+              <MiniWaveDots color="#34D399" height={9} playing={playing} />
+              <Text numberOfLines={1} style={styles.metaHint}>
+                {loop ? "单句循环中" : "双击画面左右 ±5s"}
+              </Text>
+            </View>
           </View>
         </View>
 
@@ -1010,8 +1025,11 @@ const styles = StyleSheet.create({
     color: colors.brand700
   },
   controlWrap: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.border
+    backgroundColor: colors.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(52, 211, 153, 0.16)",
+    paddingBottom: 10,
+    overflow: "hidden"
   },
   recoveringBanner: {
     flexDirection: "row",
@@ -1107,30 +1125,39 @@ const styles = StyleSheet.create({
   controlBar: {
     flexDirection: "row",
     alignItems: "center",
-    gap: spacing.sm,
+    gap: 10,
     paddingHorizontal: spacing.md,
-    paddingBottom: 4,
-    paddingTop: 0
+    paddingBottom: 8,
+    paddingTop: 2
   },
   stepButton: {
-    width: 34,
-    height: 34,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    borderWidth: 1,
+    borderColor: colors.border,
     alignItems: "center",
     justifyContent: "center"
   },
-  stepIcon: { fontSize: 15, color: colors.textSecondary },
-  playButton: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: colors.brand500,
-    alignItems: "center",
-    justifyContent: "center"
+  pressedScale: {
+    transform: [{ scale: 0.94 }],
+    opacity: 0.85
   },
-  playIcon: { fontSize: 16, color: "#fff" },
-  metaBox: { flex: 1, paddingHorizontal: spacing.sm },
+  metaBox: { flex: 1, paddingHorizontal: 4, gap: 3 },
+  metaSubRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6
+  },
+  metaHint: {
+    fontSize: 10.5,
+    fontWeight: "600",
+    color: colors.textTertiary
+  },
   chipBar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "flex-end",
     gap: 6,
@@ -1141,16 +1168,22 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "700",
     letterSpacing: 0.4,
-    color: colors.brand700
+    color: colors.brand700,
+    fontVariant: ["tabular-nums"]
   },
-  titleText: { marginTop: 1, fontSize: 11.5, color: colors.textSecondary },
+  titleText: { fontSize: 12.5, fontWeight: "700", color: colors.text },
   followChip: {
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: radius.pill,
-    backgroundColor: colors.surfaceMuted
+    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    borderWidth: 1,
+    borderColor: "rgba(148, 163, 184, 0.16)"
   },
-  followChipOn: { backgroundColor: colors.brand50 },
+  followChipOn: {
+    backgroundColor: colors.brand50,
+    borderColor: "rgba(52, 211, 153, 0.36)"
+  },
   followChipText: { fontSize: 10.5, fontWeight: "700", color: colors.textTertiary },
   followChipTextOn: { color: colors.brand700 },
   listContent: {
