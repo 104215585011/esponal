@@ -23,6 +23,7 @@ import {
   Upload,
   X
 } from "lucide-react";
+import { AudioWaterWave } from "@/app/components/AudioWaterWave";
 import { LookupCard } from "@/app/watch/LookupCard";
 import { parseSubtitleText, type AudioTranscriptCue } from "@/lib/import/audio-parser";
 
@@ -125,6 +126,10 @@ export function AudioIntensivePlayer({
   onSaveLocalTranscript,
   onGenerateLocalAiSubtitles
 }: AudioIntensivePlayerProps) {
+  const [waveEnabled, setWaveEnabled] = useState(true);
+  const [waveRippleTick, setWaveRippleTick] = useState(0);
+  const [waveRippleOrigin, setWaveRippleOrigin] = useState(0.5);
+
   const router = useRouter();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const cueRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -584,7 +589,32 @@ export function AudioIntensivePlayer({
 
       <div className="mx-auto max-w-4xl px-4 pt-5">
         {/* Audio Player Stage */}
-        <section className="rounded-3xl border border-zinc-200 bg-white p-5 shadow-card">
+        <section className="rounded-3xl border border-zinc-200 bg-white p-5 shadow-card dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-[11px] font-semibold tracking-wide text-zinc-500 dark:text-zinc-400">
+              {loopActiveCue
+                ? "单句循环中"
+                : displayMode === "blind"
+                  ? "盲听专注模式"
+                  : displayMode === "target"
+                    ? "仅原文精听"
+                    : "双语声波精听"}
+            </span>
+            <button
+              className="rounded-full border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-600 transition hover:border-brand-300 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+              onClick={() => setWaveEnabled((v) => !v)}
+              type="button"
+            >
+              {waveEnabled ? "关闭水波" : "开启水波"}
+            </button>
+          </div>
+          <AudioWaterWave
+            enabled={waveEnabled}
+            mode={loopActiveCue ? "loop" : displayMode}
+            playing={playing}
+            rippleOriginU={waveRippleOrigin}
+            rippleTrigger={waveRippleTick}
+          />
           <audio
             ref={audioRef}
             preload="metadata"
@@ -609,6 +639,8 @@ export function AudioIntensivePlayer({
             onPlay={() => {
               setPlaying(true);
               setAudioError("");
+              setWaveRippleOrigin(0.5);
+              setWaveRippleTick((n) => n + 1);
             }}
             onPause={() => {
               setPlaying(false);

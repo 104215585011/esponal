@@ -28,18 +28,20 @@
       button {
         width: 100%;
         border: 0;
-        border-radius: 6px;
-        background: #c2413b;
+        border-radius: 8px;
+        background: #047857;
         color: white;
         cursor: pointer;
         font-size: 13px;
         font-weight: 700;
-        padding: 9px 12px;
+        padding: 10px 12px;
       }
 
       button + button {
         margin-top: 8px;
-        background: #2f8f6f;
+        background: #f3f4f6;
+        color: #1f2933;
+        border: 1px solid #d1d5db;
       }
 
       .recent-harvest {
@@ -64,15 +66,13 @@
   </head>
   <body>
     <h1>LinguaMind</h1>
-    <p>西语沉浸学习插件已准备好。</p>
-    <div class="recent-harvest" id="recentHarvest">
-      <div class="recent-harvest-label">刚刚采集了一段字幕</div>
-      <div class="recent-harvest-meta" id="recentHarvestMeta">
-        尚未采集任何字幕，去 YouTube 看几个西语视频试试。
-      </div>
+    <p id="subtitleStatus">当前字幕状态：双语对照（西语 + 中文）</p>
+    <div class="recent-harvest" id="recentHarvest" hidden>
+      <div class="recent-harvest-label">最近采集</div>
+      <div class="recent-harvest-meta" id="recentHarvestMeta"></div>
     </div>
     <button id="toggleChinese" type="button">隐藏中文翻译</button>
-    <button id="openApp" type="button">打开 Web App</button>
+    <button id="openApp" type="button">打开网页版</button>
     <script src="popup.js"></script>
   </body>
 </html>

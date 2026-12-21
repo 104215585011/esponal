@@ -408,21 +408,29 @@ export function WatchClient({ videoId, videoInfo, relatedVideos, startSeconds = 
     };
   }, [videoId, isMobile, sendYouTubeCommand]);
 
-  // Handle word clicked lookup triggering pause
+  // Handle word clicked lookup triggering pause (P3-W1: only resume on close if lookup paused playback)
+  const pausedByLookupRef = useRef(false);
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+
   const handleLookup = useCallback((lookup: ActiveLookup) => {
+    pausedByLookupRef.current = isPlayingRef.current;
     setActiveLookup(lookup);
-    try {
-      if (playerRef.current && typeof playerRef.current.pauseVideo === "function") {
-        playerRef.current.pauseVideo();
-      }
-    } catch (e) {}
+    if (isPlayingRef.current) {
+      try {
+        if (playerRef.current && typeof playerRef.current.pauseVideo === "function") {
+          playerRef.current.pauseVideo();
+        }
+      } catch (e) {}
+    }
   }, []);
 
-  // Handle closing lookup triggering resume
+  // Handle closing lookup triggering resume only when lookup itself caused pause
   const handleCloseLookup = useCallback((options?: { autoPlay?: boolean }) => {
     setActiveLookup(null);
     setVideoEnded(false);
-    const shouldPlay = options?.autoPlay ?? true;
+    const shouldPlay = (options?.autoPlay ?? true) && pausedByLookupRef.current;
+    pausedByLookupRef.current = false;
     if (shouldPlay) {
       try {
         if (playerRef.current && typeof playerRef.current.playVideo === "function") {

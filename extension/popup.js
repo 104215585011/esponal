@@ -1,6 +1,8 @@
 const showChineseKey = "showChineseSubtitles";
 const toggleButton = document.getElementById("toggleChinese");
+const recentHarvestBox = document.getElementById("recentHarvest");
 const recentHarvestMeta = document.getElementById("recentHarvestMeta");
+const statusLine = document.getElementById("subtitleStatus");
 const relativeTimeFormatter = new Intl.RelativeTimeFormat("zh-CN", { numeric: "auto" });
 
 function truncateTitle(value) {
@@ -49,11 +51,12 @@ function renderRecentHarvest(harvest) {
   }
 
   if (!harvest?.videoTitle || !harvest?.harvestedAt) {
-    recentHarvestMeta.textContent =
-      "尚未采集任何字幕，去 YouTube 看几个西语视频试试。";
+    if (recentHarvestBox) recentHarvestBox.hidden = true;
+    recentHarvestMeta.textContent = "";
     return;
   }
 
+  if (recentHarvestBox) recentHarvestBox.hidden = false;
   const title = truncateTitle(harvest.videoTitle);
   const durationText = formatDuration(Number(harvest.durationSec) || 0);
   const relativeText = formatHarvestAge(harvest.harvestedAt);
@@ -72,6 +75,11 @@ function updateBadge(showChineseSubtitles) {
 function updateToggleLabel(showChineseSubtitles) {
   if (toggleButton) {
     toggleButton.textContent = showChineseSubtitles ? "隐藏中文翻译" : "显示中文翻译";
+  }
+  if (statusLine) {
+    statusLine.textContent = showChineseSubtitles
+      ? "当前字幕状态：双语对照（西语 + 中文）"
+      : "当前字幕状态：仅西语原文";
   }
 }
 

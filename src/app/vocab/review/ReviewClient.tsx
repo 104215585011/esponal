@@ -1,8 +1,8 @@
-// Timestamp: 2026-11-18 17:38
+// Timestamp: 2026-12-21 15:09
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import ConjugationTable from "@/app/components/vocab/ConjugationTable";
 import type { VerbConjugations } from "@/lib/conjugate";
 import { speak } from "@/lib/speak";
@@ -86,7 +86,12 @@ type StarterItem = {
   status?: string | null;
 };
 
-const ratings: ReviewRating[] = ["Again", "Hard", "Good", "Easy"];
+const ratings: Array<{ value: ReviewRating; label: string; keyHint: string }> = [
+  { value: "Again", label: "忘了", keyHint: "1" },
+  { value: "Hard", label: "费劲", keyHint: "2" },
+  { value: "Good", label: "记得", keyHint: "3" },
+  { value: "Easy", label: "很熟", keyHint: "4" }
+];
 
 const getMeanings = (dictData: unknown) => {
   if (!dictData || typeof dictData !== "object") return [];
@@ -141,41 +146,10 @@ export default function ReviewClient() {
   const [starterItems, setStarterItems] = useState<StarterItem[]>([]);
   const [starterIdx, setStarterIdx] = useState(0);
   const [starterMsg, setStarterMsg] = useState<string | null>(null);
+  const startConsumedRef = useRef(false);
+  const submittingRef = useRef(false);
 
-  const loadCountsAndStarter = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [revRes, starterRes] = await Promise.all([
-        fetch("/api/vocab/review?mode=all", { cache: "no-store" }),
-        fetch("/api/vocab/starter?lang=es", { cache: "no-store" })
-      ]);
-      if (!revRes.ok) throw new Error("load failed");
-      const revData = (await revRes.json()) as ReviewResponse;
-      if (revData.counts) {
-        setCounts(revData.counts);
-      } else {
-        const len = revData.dueWords?.length ?? 0;
-        setCounts({ recent: 0, due: len, quick5: Math.min(5, len), unstartedNew: 0 });
-      }
-      setTotalDue(revData.totalDue ?? 0);
-
-      if (starterRes.ok) {
-        const stData = (await starterRes.json()) as { items?: StarterItem[] };
-        setStarterItems(stData.items ?? []);
-      }
-    } catch {
-      setError("复习信息加载失败，请稍后再试。");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadCountsAndStarter();
-  }, [loadCountsAndStarter]);
-
-  const startSession = async (chosen: QueueMode) => {
+  const startSession = useCallback(async (chosen: QueueMode) => {
     setLoading(true);
     setError(null);
     setQueueMode(chosen);
@@ -197,7 +171,56 @@ export default function ReviewClient() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  const loadCountsAndStarter = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [revRes, starterRes] = await Promise.all([
+        fetch("/api/vocab/review?mode=all", { cache: "no-store" }),
+        fetch("/api/vocab/starter?lang=es", { cache: "no-store" })
+      ]);
+      if (!revRes.ok) throw new Error("load failed");
+      const revData = (await revRes.json()) as ReviewResponse;
+      const resolvedCounts: ReviewCounts = revData.counts ?? {
+        recent: 0,
+        due: revData.dueWords?.length ?? 0,
+        quick5: Math.min(5, revData.dueWords?.length ?? 0),
+        unstartedNew: 0
+      };
+      setCounts(resolvedCounts);
+      setTotalDue(revData.totalDue ?? 0);
+
+      if (starterRes.ok) {
+        const stData = (await starterRes.json()) as { items?: StarterItem[] };
+        setStarterItems(stData.items ?? []);
+      }
+
+      // 一次性消费 ?start=quick5（P3-W2）：仅白名单值生效，消费后从 URL 移除且保留其余参数
+      if (typeof window !== "undefined" && !startConsumedRef.current) {
+        const url = new URL(window.location.href);
+        const startParam = url.searchParams.get("start");
+        if (startParam === "quick5") {
+          startConsumedRef.current = true;
+          url.searchParams.delete("start");
+          window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+          if (resolvedCounts.quick5 > 0) {
+            void startSession("quick5");
+            return;
+          }
+        }
+      }
+    } catch {
+      setError("复习信息加载失败，请稍后再试。");
+    } finally {
+      setLoading(false);
+    }
+  }, [startSession]);
+
+  useEffect(() => {
+    void loadCountsAndStarter();
+  }, [loadCountsAndStarter]);
 
   const currentWord = words[index] ?? null;
   const reviewedCount = Math.min(index, words.length);
@@ -213,33 +236,73 @@ export default function ReviewClient() {
     }
   }, [view, mode, recallActive, currentWord, showBack]);
 
-  async function submitRating(rating: ReviewRating) {
-    if (!currentWord || submitting) return;
+  const submitRating = useCallback(
+    async (rating: ReviewRating) => {
+      if (!currentWord || submitting || submittingRef.current) return;
 
-    setSubmitting(true);
-    setError(null);
+      submittingRef.current = true;
+      setSubmitting(true);
+      setError(null);
 
-    try {
-      const response = await fetch(`/api/vocab/review/${currentWord.id}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rating, itemType: currentWord.itemType ?? "word" })
-      });
+      try {
+        const response = await fetch(`/api/vocab/review/${currentWord.id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rating, itemType: currentWord.itemType ?? "word" })
+        });
 
-      if (!response.ok) throw new Error("save failed");
+        if (!response.ok) throw new Error("save failed");
 
-      setReviewedLemmas((prev) =>
-        prev.includes(currentWord.lemma) ? prev : [...prev, currentWord.lemma]
-      );
-      setIndex((value) => value + 1);
-      setShowBack(false);
-      setRecallActive(queueMode !== "recent");
-    } catch {
-      setError("评分保存失败，请重试。");
-    } finally {
-      setSubmitting(false);
-    }
-  }
+        setReviewedLemmas((prev) =>
+          prev.includes(currentWord.lemma) ? prev : [...prev, currentWord.lemma]
+        );
+        setIndex((value) => value + 1);
+        setShowBack(false);
+        setRecallActive(queueMode !== "recent");
+      } catch {
+        setError("评分保存失败，请重试。");
+      } finally {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
+    },
+    [currentWord, submitting, queueMode]
+  );
+
+  // 安全键盘快捷键（P3-W2）：仅在练习态生效，输入框/按钮聚焦/按键连发/提交中不拦截
+  useEffect(() => {
+    if (view !== "session" || !currentWord) return;
+    const isBrowseFirst = queueMode === "recent" && !recallActive;
+    if (isBrowseFirst) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || submittingRef.current) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        tag === "button" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.code === "Space" && !showBack) {
+        e.preventDefault();
+        setShowBack(true);
+        return;
+      }
+      if (showBack && (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4")) {
+        e.preventDefault();
+        const picked = ratings[Number(e.key) - 1];
+        if (picked) void submitRating(picked.value);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [view, currentWord, queueMode, recallActive, showBack, submitRating]);
 
   async function markKnownOrSkip() {
     if (!currentWord || submitting) return;
@@ -880,15 +943,15 @@ export default function ReviewClient() {
             >
               {showBack ? "收起答案" : "翻面"}
             </button>
-            {ratings.map((rating) => (
+            {ratings.map((item) => (
               <button
-                key={rating}
+                key={item.value}
                 type="button"
-                className="inline-flex min-h-[44px] items-center justify-center rounded-full bg-brand-500 px-5 text-sm font-semibold text-white disabled:opacity-60"
+                className="inline-flex min-h-[44px] items-center justify-center rounded-full bg-brand-700 px-5 text-sm font-semibold text-white transition hover:bg-brand-800 disabled:opacity-50 dark:bg-brand-400 dark:text-zinc-950 dark:hover:bg-brand-300"
                 disabled={!showBack || submitting}
-                onClick={() => void submitRating(rating)}
+                onClick={() => void submitRating(item.value)}
               >
-                {rating}
+                {item.label}
               </button>
             ))}
             {canQuickKnown ? (

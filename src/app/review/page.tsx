@@ -1,8 +1,9 @@
-// Timestamp: 2026-11-15 02:35
+// Timestamp: 2026-12-21 15:10
 import Link from "next/link";
 import { getServerSession } from "next-auth";
 import { getAuthOptions } from "@/lib/auth";
-import { getDueReviewCount, getVocabStats } from "@/lib/vocab";
+import { resolveRequestLanguage } from "@/lib/languages";
+import { getSeparatedReviewQueues, getVocabStats } from "@/lib/vocab";
 
 export const dynamic = "force-dynamic";
 
@@ -13,13 +14,24 @@ type SessionUserWithId = {
 export default async function MobileReviewPage() {
   const session = await getServerSession(getAuthOptions());
   const userId = (session?.user as SessionUserWithId | undefined)?.id;
+  const activeLanguage = userId
+    ? await resolveRequestLanguage(null, undefined, userId).catch(() => "es" as const)
+    : ("es" as const);
 
-  const [dueCount, stats] = userId
+  const [queueData, stats] = userId
     ? await Promise.all([
-        getDueReviewCount(userId).catch(() => 0),
-        getVocabStats(userId).catch(() => null),
+        getSeparatedReviewQueues({
+          userId,
+          language: activeLanguage,
+          limit: 1,
+          mode: "all"
+        }).catch(() => null),
+        getVocabStats(userId, new Date(), activeLanguage).catch(() => null)
       ])
-    : [0, null];
+    : [null, null];
+
+  const dueCount = queueData?.totalDue ?? 0;
+  const quick5Count = Math.max(0, Math.min(5, queueData?.counts?.quick5 ?? 0));
 
   return (
     <main className="px-4 pb-6 pt-5">
@@ -32,26 +44,30 @@ export default async function MobileReviewPage() {
 
       {userId ? (
         <div className="mt-4 rounded-2xl border border-zinc-200/70 bg-white p-5 shadow-card dark:border-zinc-800/70 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500 dark:text-zinc-400">当前待复习</div>
+          <div className="text-xs text-zinc-500 dark:text-zinc-400">
+            {quick5Count > 0 ? "今日快速巩固" : "当前待复习"}
+          </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="font-display text-4xl font-extrabold text-zinc-950 dark:text-zinc-50">
-              {dueCount}
+              {quick5Count > 0 ? quick5Count : dueCount}
             </span>
             <span className="text-sm text-zinc-500 dark:text-zinc-400">
-              词{stats ? ` · 已累计收藏 ${stats.totalSaved} 词` : ""}
+              {quick5Count > 0 ? "张可练" : "词"}
+              {dueCount > 0 ? ` · 到期 ${dueCount} 词` : ""}
+              {stats ? ` · 已累计收藏 ${stats.totalSaved} 词` : ""}
             </span>
           </div>
           <Link
-            href="/vocab/review"
-            className="mt-4 flex w-full items-center justify-center rounded-full bg-brand-500 py-3 text-sm font-semibold text-white transition active:scale-[0.99] hover:bg-brand-600"
+            href={quick5Count > 0 ? "/vocab/review?start=quick5" : "/lectura"}
+            className="mt-4 flex min-h-11 w-full items-center justify-center rounded-full bg-brand-700 py-3 text-sm font-semibold text-white transition active:scale-[0.99] hover:bg-brand-800 dark:bg-brand-400 dark:text-zinc-950 dark:hover:bg-brand-300"
           >
-            {dueCount > 0 ? "开始复习 →" : "去看看生词本 →"}
+            {quick5Count > 0 ? `复习 ${quick5Count} 张 →` : "去读一篇短文积累生词 →"}
           </Link>
         </div>
       ) : (
         <Link
           href="/auth/sign-in?callbackUrl=/review"
-          className="mt-4 flex w-full items-center justify-center rounded-full bg-brand-500 py-3 text-sm font-semibold text-white transition active:scale-[0.99] hover:bg-brand-600"
+          className="mt-4 flex min-h-11 w-full items-center justify-center rounded-full bg-brand-700 py-3 text-sm font-semibold text-white transition active:scale-[0.99] hover:bg-brand-800 dark:bg-brand-400 dark:text-zinc-950 dark:hover:bg-brand-300"
         >
           登录后开始复习 →
         </Link>

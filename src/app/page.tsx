@@ -1,14 +1,20 @@
-// Timestamp: 2026-11-17 13:54
+// Timestamp: 2026-12-21 14:57
 import Link from "next/link";
 import { getServerSession } from "next-auth";
 import { ContinueLearning } from "@/app/components/web/ContinueLearning";
 import { HomeHero } from "@/app/components/web/HomeHero";
 import { SiteHeader } from "@/app/components/web/SiteHeader";
+import { YesterdayWordCard } from "@/app/components/web/YesterdayWordCard";
 import { getAuthOptions } from "@/lib/auth";
 import { curatedChannels } from "@/lib/channels";
 import { getLastCourseEncounter, getLastVideoEncounter } from "@/lib/continueLearning";
+import { getVideoViewsByUser } from "@/lib/corpus";
+import { selectWebHomePrimaryAction } from "@/lib/homeResume";
+import { resolveRequestLanguage } from "@/lib/languages";
+import { getLecturaFeedForUser } from "@/lib/lectura/catalog";
 import { prisma } from "@/lib/prisma";
-import { getVocabStats } from "@/lib/vocab";
+import { getSeparatedReviewQueues, getVocabStats } from "@/lib/vocab";
+import { readWatchProgress } from "@/lib/watch-progress";
 import { lecturaStories } from "@/../content/lectura";
 
 export const dynamic = "force-dynamic";
@@ -126,12 +132,74 @@ function ToolCard({ title, description, href }: ToolItem) {
 export default async function HomePage() {
   const session = await getServerSession(getAuthOptions());
   const userId = (session?.user as SessionUserWithId | undefined)?.id;
-  const [stats, readCount, lastVideo, lastCourse] = await Promise.all([
-    userId ? getVocabStats(userId) : Promise.resolve(null),
-    userId ? prisma.lecturaRead.count({ where: { userId } }) : Promise.resolve(null),
-    userId ? getLastVideoEncounter(userId).catch(() => null) : Promise.resolve(null),
-    userId ? getLastCourseEncounter(userId).catch(() => null) : Promise.resolve(null),
-  ]);
+  const activeLanguage = userId
+    ? await resolveRequestLanguage(null, undefined, userId).catch(() => "es" as const)
+    : ("es" as const);
+
+  const [stats, readCount, lastVideo, lastCourse, videoViews, lecturaFeed, reviewQueue] =
+    await Promise.all([
+      userId ? getVocabStats(userId, new Date(), activeLanguage) : Promise.resolve(null),
+      userId
+        ? prisma.lecturaRead.count({ where: { userId, completed: true } })
+        : Promise.resolve(null),
+      userId ? getLastVideoEncounter(userId).catch(() => null) : Promise.resolve(null),
+      userId ? getLastCourseEncounter(userId).catch(() => null) : Promise.resolve(null),
+      userId ? getVideoViewsByUser(userId, 8, activeLanguage).catch(() => []) : Promise.resolve([]),
+      userId
+        ? getLecturaFeedForUser({ language: activeLanguage, userId, onlyCurated: true }).catch(
+            () => null
+          )
+        : Promise.resolve(null),
+      userId
+        ? getSeparatedReviewQueues({
+            userId,
+            language: activeLanguage,
+            limit: 12,
+            mode: "recent"
+          }).catch(() => null)
+        : Promise.resolve(null)
+    ]);
+
+  const recentWordsForPilot = (reviewQueue?.items ?? []).map((item) => ({
+    lemma: item.lemma,
+    language: item.language ?? activeLanguage,
+    encounters: (item.encounters ?? []).map((e) => ({
+      sourceType: e.sourceType,
+      sourceUrl: e.sourceUrl,
+      originalSentence: e.originalSentence,
+      createdAt: e.createdAt
+    }))
+  }));
+
+  const progressMap =
+    userId && videoViews.length > 0
+      ? await readWatchProgress(
+          userId,
+          videoViews.map((v) => v.videoId)
+        ).catch(() => ({} as Record<string, { position: number; duration: number }>))
+      : ({} as Record<string, { position: number; duration: number }>);
+
+  const quick5Count = reviewQueue?.counts?.quick5 ?? 0;
+  const primaryAction = userId
+    ? selectWebHomePrimaryAction({
+        isLoggedIn: true,
+        language: activeLanguage,
+        videoHistory: videoViews.map((v) => ({
+          videoId: v.videoId,
+          language: v.language,
+          title: v.title,
+          channelTitle: v.channelTitle,
+          thumbnail: v.thumbnail,
+          viewedAt: v.viewedAt.toISOString(),
+          position: progressMap[v.videoId]?.position ?? null,
+          duration: progressMap[v.videoId]?.duration ?? null
+        })),
+        lecturaContinue: lecturaFeed?.continueReading ?? null,
+        videoEncounter: lastVideo,
+        courseEncounter: lastCourse,
+        quick5Count
+      })
+    : null;
 
   // Kept for static test verification (tests/home001.test.mjs):
   // curatedChannels, video-sections
@@ -182,16 +250,23 @@ export default async function HomePage() {
     <main className="min-h-screen bg-white md:bg-app">
       <SiteHeader />
       <div className="mx-auto w-full max-w-app-shell px-0 pb-[calc(3.5rem+env(safe-area-inset-bottom)+28px)] pt-0 md:px-6 md:py-16 lg:px-8">
-        <div className="md:hidden">
-          <HomeHero isLoggedIn={!!userId} />
-        </div>
-        <div className="hidden md:block">
-          <HomeHero isLoggedIn={!!userId} />
-        </div>
+        <HomeHero isLoggedIn={!!userId} />
 
         {userId ? (
           <div className="mx-[22px] mt-6 md:mx-0">
-            <ContinueLearning videoEncounter={lastVideo} courseEncounter={lastCourse} />
+            <ContinueLearning
+              courseEncounter={lastCourse}
+              primaryAction={primaryAction}
+              quick5Count={quick5Count}
+              videoEncounter={lastVideo}
+            />
+            {activeLanguage === "es" && recentWordsForPilot.length > 0 ? (
+              <YesterdayWordCard
+                language={activeLanguage}
+                recentWords={recentWordsForPilot}
+                userId={userId}
+              />
+            ) : null}
           </div>
         ) : null}
 

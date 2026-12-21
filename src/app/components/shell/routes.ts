@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-13 13:40
+// Timestamp: 2026-12-21 14:57
 import { BookOpen, Home, Play, RotateCcw, User, type LucideIcon } from "lucide-react";
 
 export type ShellRouteLevel = "tab" | "push" | "sheet";
@@ -31,11 +31,13 @@ export const shellTabRoutes: ShellRoute[] = [
  */
 export const shellPushRoutes: ShellRoute[] = [
   { path: "/import/library", label: "我的导入", level: "push", parentTab: "/lectura" },
+  { path: "/import/local/[id]", label: "本机材料", level: "push", parentTab: "/lectura" },
   { path: "/import/[id]", label: "导入阅读", level: "push", parentTab: "/lectura" },
   { path: "/import", label: "导入", level: "push", parentTab: "/lectura" },
   { path: "/lectura/[slug]", label: "短文阅读", level: "push", parentTab: "/lectura" },
   { path: "/vocab/review", label: "复习队列", level: "push", parentTab: "/review" },
   { path: "/vocab", label: "语料库", level: "push", parentTab: "/" },
+  { path: "/admin", label: "管理后台", level: "push", parentTab: "/me" },
   { path: "/account/credits", label: "积分账户", level: "push", parentTab: "/me" },
   { path: "/membership", label: "会员", level: "push", parentTab: "/me" },
   { path: "/settings", label: "设置", level: "push", parentTab: "/me" },
