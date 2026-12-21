@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-17 15:18
+// Timestamp: 2026-12-21 14:55
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { LearningLanguage } from "@/lib/preferences";
 
@@ -24,6 +24,8 @@ export type WatchProgress = {
   duration: number;
   /** 材料自身语种，便于从历史打开时保持原语种隔离 */
   language?: LearningLanguage;
+  /** 归属账号 ID，用于防止换账号时旧本地缓存串号 */
+  userId?: string;
   updatedAt: string;
 };
 
@@ -87,12 +89,15 @@ function persist(): Promise<void> {
 export function adoptServerProgress(
   videoId: string,
   position: number,
-  duration: number
+  duration: number,
+  language?: LearningLanguage,
+  userId?: string
 ): boolean {
   if (!videoId || !Number.isFinite(position) || position <= 0) return false;
 
   const local = cache[videoId];
-  if (local && local.position >= position) return false;
+  const sameOwner = !userId || !local?.userId || local.userId === userId;
+  if (local && sameOwner && local.position >= position) return false;
 
   cache = {
     ...cache,
@@ -100,7 +105,9 @@ export function adoptServerProgress(
       videoId,
       position: Math.floor(position),
       duration: Number.isFinite(duration) && duration > 0 ? Math.floor(duration) : 0,
-      updatedAt: new Date().toISOString()
+      language: language ?? local?.language,
+      userId: userId ?? local?.userId,
+      updatedAt: local && sameOwner ? local.updatedAt : new Date().toISOString()
     }
   };
 
@@ -112,7 +119,8 @@ export async function saveWatchProgress(
   videoId: string,
   position: number,
   duration: number,
-  language?: LearningLanguage
+  language?: LearningLanguage,
+  userId?: string
 ): Promise<void> {
   if (!videoId) return;
   if (!Number.isFinite(position) || position < 0) return;
@@ -124,6 +132,7 @@ export async function saveWatchProgress(
       position: Math.floor(position),
       duration: Number.isFinite(duration) && duration > 0 ? Math.floor(duration) : 0,
       language: language ?? cache[videoId]?.language,
+      userId: userId ?? cache[videoId]?.userId,
       updatedAt: new Date().toISOString()
     }
   };
@@ -132,6 +141,16 @@ export async function saveWatchProgress(
     await AsyncStorage.setItem(KEY, JSON.stringify(cache));
   } catch {
     // 存不下不影响播放
+  }
+}
+
+export async function clearAllWatchProgress(): Promise<void> {
+  cache = {};
+  loaded = true;
+  try {
+    await AsyncStorage.removeItem(KEY);
+  } catch {
+    // ignore
   }
 }
 

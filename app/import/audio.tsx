@@ -35,7 +35,6 @@ import { useAuth } from "@/auth/AuthProvider";
 import { AppIcon } from "@/components/AppIcon";
 import {
   AcousticDotVisualizer,
-  LuminousDotField,
   MiniWaveDots,
   PulsePlayButton
 } from "@/components/LuminousEffects";
@@ -130,6 +129,9 @@ export default function ImportedAudioPlayerScreen() {
   const [rate, setRate] = useState<number>(1.0);
   const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
   const [displayMode, setDisplayMode] = useState<DisplayMode>("bilingual");
+  const [waveEnabled, setWaveEnabled] = useState(true);
+  const [waveRippleTick, setWaveRippleTick] = useState(0);
+  const [waveRippleOrigin, setWaveRippleOrigin] = useState(0.5);
   const [loopActive, setLoopActive] = useState(false);
   const [loopIndex, setLoopIndex] = useState<number | null>(null);
   const [peeked, setPeeked] = useState<Record<number, boolean>>({});
@@ -147,9 +149,12 @@ export default function ImportedAudioPlayerScreen() {
   const [translateMissing, setTranslateMissing] = useState(true);
   const [savingImport, setSavingImport] = useState(false);
 
-  // Word lookup sheet
+  // Word lookup sheet (P3: freeze tapped cue timestamp & translation, resume only if lookup paused)
   const [lookupWord, setLookupWord] = useState<string | null>(null);
   const [lookupContext, setLookupContext] = useState("");
+  const [lookupTranslation, setLookupTranslation] = useState<string | undefined>(undefined);
+  const [lookupTimestampSec, setLookupTimestampSec] = useState<number | undefined>(undefined);
+  const pausedByLookupRef = useRef(false);
 
   const currentTime = seeking ? seekPreview : status.currentTime ?? 0;
   const duration = (status.duration && status.duration > 0 ? status.duration : initialDurationSec) || 0;
@@ -703,7 +708,7 @@ export default function ImportedAudioPlayerScreen() {
         </View>
       ) : (
         <>
-          {/* Deep Space Aurora Audio Stage Card */}
+          {/* Deep Space Aurora Audio Stage Card（P7 单层流动粒子水波，不叠双层动画） */}
           <View
             style={[
               styles.stage,
@@ -711,12 +716,7 @@ export default function ImportedAudioPlayerScreen() {
               loopActive && styles.stageLoop
             ]}
           >
-            <LuminousDotField
-              accent={displayMode === "blind" ? "indigo" : loopActive ? "amber" : "emerald"}
-              height={265}
-            />
-
-            {/* 声波光点矩阵舞台顶部状态 + 14×5 动态波点矩阵 */}
+            {/* 声波粒子水波舞台顶部状态 + 28×4 流动水波 */}
             <View style={styles.stageHeaderRow}>
               <View style={styles.stageModeBadge}>
                 <MiniWaveDots
@@ -740,13 +740,27 @@ export default function ImportedAudioPlayerScreen() {
                         : "双语声波精听"}
                 </Text>
               </View>
-              <Text style={styles.stageRatePill}>{rate}x</Text>
+              <View style={styles.stageRightMeta}>
+                <Pressable
+                  hitSlop={6}
+                  onPress={() => setWaveEnabled((prev) => !prev)}
+                  style={styles.stageWaveToggle}
+                >
+                  <Text style={styles.stageWaveToggleText}>
+                    {waveEnabled ? "水波开" : "水波关"}
+                  </Text>
+                </Pressable>
+                <Text style={styles.stageRatePill}>{rate}x</Text>
+              </View>
             </View>
 
             <View style={styles.visualizerWrap}>
               <AcousticDotVisualizer
+                enabled={waveEnabled}
                 mode={loopActive ? "loop" : displayMode}
                 playing={isPlaying}
+                rippleOrigin={waveRippleOrigin}
+                rippleTrigger={waveRippleTick}
               />
             </View>
 
@@ -788,7 +802,11 @@ export default function ImportedAudioPlayerScreen() {
               </Pressable>
 
               <Pressable
-                onPress={() => jumpBy(-5)}
+                onPress={() => {
+                  setWaveRippleOrigin(0.32);
+                  setWaveRippleTick((n) => n + 1);
+                  jumpBy(-5);
+                }}
                 style={({ pressed }) => [styles.stepBtn, pressed && styles.ctrlPressed]}
               >
                 <AppIcon color={colors.text} name="rewind5" size={16} />
@@ -796,13 +814,21 @@ export default function ImportedAudioPlayerScreen() {
               </Pressable>
 
               <PulsePlayButton
-                onPress={togglePlay}
+                onPress={() => {
+                  setWaveRippleOrigin(0.5);
+                  setWaveRippleTick((n) => n + 1);
+                  togglePlay();
+                }}
                 playing={isPlaying}
                 size={50}
               />
 
               <Pressable
-                onPress={() => jumpBy(5)}
+                onPress={() => {
+                  setWaveRippleOrigin(0.68);
+                  setWaveRippleTick((n) => n + 1);
+                  jumpBy(5);
+                }}
                 style={({ pressed }) => [styles.stepBtn, pressed && styles.ctrlPressed]}
               >
                 <Text style={styles.stepText}>+5s</Text>
@@ -1061,8 +1087,11 @@ export default function ImportedAudioPlayerScreen() {
                               <Pressable
                                 key={tIdx}
                                 onPress={() => {
-                                  player.pause();
+                                  pausedByLookupRef.current = Boolean(isPlaying);
+                                  if (isPlaying) player.pause();
                                   setLookupContext(item.text);
+                                  setLookupTranslation(item.zh || undefined);
+                                  setLookupTimestampSec(Math.max(0, Math.floor(item.start)));
                                   setLookupWord(tok.clean!);
                                 }}
                               >
@@ -1091,9 +1120,19 @@ export default function ImportedAudioPlayerScreen() {
       <LookupSheet
         context={lookupContext}
         language={language}
-        onClose={() => setLookupWord(null)}
+        onClose={() => {
+          setLookupWord(null);
+          setLookupTranslation(undefined);
+          setLookupTimestampSec(undefined);
+          if (pausedByLookupRef.current) {
+            pausedByLookupRef.current = false;
+            player.play();
+          }
+        }}
         sourceType="import"
         sourceUrl={`import://${id}`}
+        timestampSec={lookupTimestampSec}
+        translatedSentence={lookupTranslation}
         word={lookupWord}
       />
 
@@ -1229,6 +1268,24 @@ const styles = StyleSheet.create({
   },
   stageModeText: {
     fontSize: 11,
+    fontWeight: "700",
+    color: colors.textSecondary
+  },
+  stageRightMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6
+  },
+  stageWaveToggle: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    borderWidth: 1,
+    borderColor: "rgba(148, 163, 184, 0.2)"
+  },
+  stageWaveToggleText: {
+    fontSize: 10.5,
     fontWeight: "700",
     color: colors.textSecondary
   },

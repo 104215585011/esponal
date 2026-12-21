@@ -56,10 +56,12 @@ const PERSON_ROWS: Array<{ key: keyof VerbConjugationPersons; label: string }> =
   { key: "ellos", label: "ellos" }
 ];
 
-// Timestamp: 2026-11-17 15:25
+// Timestamp: 2026-12-21 15:05
 type LookupSheetProps = {
   word: string | null;
   context?: string;
+  translatedSentence?: string;
+  timestampSec?: number;
   language?: LearningLanguage;
   sourceType?: "video" | "course" | "lectura" | "dissect" | "grammar" | "import" | "talk";
   sourceUrl?: string;
@@ -79,6 +81,8 @@ function langLabel(code?: string | null) {
 export function LookupSheet({
   word,
   context,
+  translatedSentence,
+  timestampSec,
   language,
   sourceType = "lectura",
   sourceUrl = "app://mobile/lookup",
@@ -179,6 +183,12 @@ export function LookupSheet({
           data.word ||
           data.lemma;
 
+        const resolvedTimestampSec =
+          typeof timestampSec === "number" && Number.isFinite(timestampSec) && timestampSec >= 0
+            ? Math.floor(timestampSec)
+            : 0;
+        const resolvedTranslatedSentence = translatedSentence?.trim() || "";
+
         await saveWord({
           word: data.word || word || data.lemma,
           lemma: data.lemma,
@@ -189,23 +199,36 @@ export function LookupSheet({
           sourceType,
           sourceUrl,
           originalSentence: resolvedSentence,
-          translatedSentence: data.examples?.[0]?.zh?.trim() || resolvedTranslation,
-          timestampSec: 0,
+          translatedSentence: resolvedTranslatedSentence,
+          timestampSec: resolvedTimestampSec,
           language: lookupLang
         });
         setSaved(true);
+        // 一个结果只说一次：普通保存已由按钮切换为「已在XX词库」表达，仅标记已掌握时补说明
         setSavedHint(
           markAsKnown
             ? `已标记为已掌握（记入${langLabel(lookupLang)}词库并跳过复习）`
-            : `已加入${langLabel(lookupLang)}词库`
+            : null
         );
       } catch (e) {
-        setSavedHint(e instanceof Error ? e.message : "加入失败");
+        setSavedHint(e instanceof Error ? e.message : "加入失败，请重试");
       } finally {
         setSaving(false);
       }
     },
-    [data, saving, saved, context, lookupLang, mtMeaning, word, sourceType, sourceUrl]
+    [
+      data,
+      saving,
+      saved,
+      context,
+      translatedSentence,
+      timestampSec,
+      lookupLang,
+      mtMeaning,
+      word,
+      sourceType,
+      sourceUrl
+    ]
   );
 
   const meanings = data?.meanings ?? [];
@@ -687,7 +710,8 @@ const styles = StyleSheet.create({
     color: colors.textSecondary
   },
   tenseTabTextActive: {
-    color: "#fff"
+    color: "#080D1A",
+    fontWeight: "700"
   },
   personGrid: {
     flexDirection: "row",
@@ -768,7 +792,7 @@ const styles = StyleSheet.create({
   saveButtonDone: {
     backgroundColor: colors.brand50
   },
-  saveButtonText: { fontSize: 15, fontWeight: "700", color: "#fff" },
+  saveButtonText: { fontSize: 15, fontWeight: "800", color: "#080D1A" },
   saveButtonTextDone: { color: colors.brand700 },
   savedHint: {
     marginTop: spacing.sm,

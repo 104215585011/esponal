@@ -1,9 +1,10 @@
-// Timestamp: 2026-12-02 08:42
+// Timestamp: 2026-12-21 15:14
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as DocumentPicker from "expo-document-picker";
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -285,6 +286,25 @@ export function ImportShelfPanel() {
     () => folderGroups.find((g) => g.key === activeFolderKey) ?? null,
     [folderGroups, activeFolderKey]
   );
+
+  // Android 返回键分层退出：先退多选模式，再退当前文件夹（02-android.md P5）
+  useEffect(() => {
+    if (!selectMode && !activeFolderKey) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (selectMode) {
+        setSelectMode(false);
+        setSelectedIds(new Set());
+        return true;
+      }
+      if (activeFolderKey) {
+        setActiveFolderKey(null);
+        setSearchQuery("");
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [selectMode, activeFolderKey]);
 
   const filteredItems = useMemo(() => {
     if (!activeGroup) return [];

@@ -1,10 +1,19 @@
-// Timestamp: 2026-12-21 11:35
-import { memo, useEffect } from "react";
-import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+// Timestamp: 2026-12-21 15:20
+import { memo, useEffect, useState } from "react";
+import {
+  AppState,
+  Pressable,
+  StyleSheet,
+  View,
+  type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle
+} from "react-native";
 import Animated, {
   Easing,
   cancelAnimation,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withDelay,
   withRepeat,
@@ -168,51 +177,143 @@ export const LuminousDotField = memo(function LuminousDotField({
 });
 
 /**
- * 音频精听 / 播放舞台专属 · 14×5 实时声波光点矩阵（Acoustic Dot Visualizer）。
- * - 播放时波点像声浪起伏发光，暂停时平滑收束为轻柔呼吸微光；
- * - 随模式（双语 / 仅原文 / 盲听 / 单句循环）自动切换极光色相。
+ * P7 · 音频精听主舞台 · 28×4 流动粒子水波（单共享时钟，Reanimated UI 线程 60fps）。
+ * 严格遵循 docs/linguamind-ui/05-motion.md 建议算法：
+ * - 播放时推进相位（~4.6s 主周期），暂停时 ~200ms 收束至低幅静帧并从原相位恢复；
+ * - 后台 / 系统「减少动态效果」时立即停动，无残余帧回调；
+ * - 触发播放/重听时从按钮对应横坐标向外扩散 1.7s 衰减涟漪。
  */
-const AC_COLS = Array.from({ length: 14 }, (_, i) => i);
-const AC_ROWS = Array.from({ length: 5 }, (_, i) => i);
+const WAVE_COLS = 28;
+const WAVE_ROWS = 4;
+const WAVE_HEIGHT = 96;
 
-const AcousticDotCell = memo(function AcousticDotCell({
-  col,
-  row,
-  phase,
-  energy,
-  lowColor,
-  highColor
-}: {
-  col: number;
+type WaveParticleSpec = {
+  key: string;
+  u: number;
+  v: number;
   row: number;
-  phase: SharedValue<number>;
-  energy: SharedValue<number>;
-  lowColor: string;
-  highColor: string;
-}) {
-  const normX = col / (AC_COLS.length - 1);
-  const envelope = Math.sin(normX * Math.PI);
-  const fromBottom = AC_ROWS.length - 1 - row;
+  edge: number;
+  baseRadius: number;
+};
 
-  const dotStyle = useAnimatedStyle(() => {
-    const t = phase.value * Math.PI * 2;
-    const rawWave = Math.abs(Math.sin(t + col * 0.52) * Math.cos(t * 0.55 - col * 0.34));
-    const idleWave = 0.22 + 0.10 * Math.sin(t * 0.5 + col * 0.45);
-    const colLevel = (idleWave * (1 - energy.value) + (0.28 + 0.72 * rawWave) * energy.value) * (0.35 + 0.65 * envelope);
-    const litHeight = colLevel * AC_ROWS.length;
-    const intensity = Math.max(0, Math.min(1, litHeight - fromBottom + 0.28));
+const WAVE_PARTICLES: WaveParticleSpec[] = (() => {
+  const out: WaveParticleSpec[] = [];
+  for (let r = 0; r < WAVE_ROWS; r += 1) {
+    const v = WAVE_ROWS > 1 ? r / (WAVE_ROWS - 1) - 0.5 : 0;
+    for (let c = 0; c < WAVE_COLS; c += 1) {
+      const u = c / (WAVE_COLS - 1);
+      const edge = 0.2 + 0.8 * Math.sin(Math.PI * u);
+      const depthBoost = 1 - Math.abs(v) * 0.55;
+      out.push({
+        key: `${r}-${c}`,
+        u,
+        v,
+        row: r,
+        edge,
+        baseRadius: 1.0 + 0.65 * edge * depthBoost
+      });
+    }
+  }
+  return out;
+})();
+
+function pickWaveParticleColor(
+  u: number,
+  mode: "bilingual" | "target" | "blind" | "loop"
+): string {
+  if (mode === "blind") {
+    return u < 0.5 ? "#38BDF8" : "#818CF8";
+  }
+  if (mode === "loop") {
+    if (u < 0.35) return "#38BDF8";
+    if (u < 0.72) return "#6EE7B7";
+    return "#818CF8";
+  }
+  if (mode === "target") {
+    if (u < 0.55) return "#38BDF8";
+    if (u < 0.85) return "#2DD4BF";
+    return "#818CF8";
+  }
+  // bilingual: 左蓝 #38BDF8 -> 中青 #2DD4BF / #6EE7B7 -> 右靛 #818CF8
+  if (u < 0.3) return "#38BDF8";
+  if (u < 0.6) return "#2DD4BF";
+  if (u < 0.78) return "#6EE7B7";
+  return "#818CF8";
+}
+
+const WaterWaveDot = memo(function WaterWaveDot({
+  spec,
+  color,
+  widthVal,
+  clockSec,
+  energy,
+  rippleElapsed,
+  rippleOriginU,
+  dimEdges
+}: {
+  spec: WaveParticleSpec;
+  color: string;
+  widthVal: SharedValue<number>;
+  clockSec: SharedValue<number>;
+  energy: SharedValue<number>;
+  rippleElapsed: SharedValue<number>;
+  rippleOriginU: SharedValue<number>;
+  dimEdges: boolean;
+}) {
+  const { u, v, edge, baseRadius } = spec;
+  const diameter = baseRadius * 2.1;
+
+  const animStyle = useAnimatedStyle(() => {
+    const W = widthVal.value;
+    const H = WAVE_HEIGHT;
+    const t = clockSec.value;
+    const e = energy.value;
+
+    const q = Math.PI * 2 * 1.48 * u - 1.36 * t;
+    const phase = q + 0.26 * Math.sin(4.3 * u - 0.51 * t) + 2.45 * v;
+    // 暂停时收束至低幅静帧（0.07H），播放时舒展至标准幅（0.24H）
+    const amp = H * (0.07 + 0.17 * e) * edge;
+    const x = W * u + 1.8 * Math.cos(q) * edge;
+    let y =
+      H * 0.51 +
+      amp * (Math.sin(phase) + 0.18 * Math.sin(Math.PI * 2 * 2.44 * u - 2.13 * t - 2 * v));
+
+    // 点击播放/重听扩散涟漪（1.7 秒内有效）
+    const rel = rippleElapsed.value;
+    if (rel > 0 && rel < 1.7) {
+      const d = Math.abs(u - rippleOriginU.value) - 0.66 * rel;
+      y += 0.1 * H * Math.exp(-1.52 * rel - 63 * d * d) * Math.cos(34 * d);
+    }
+
+    const rowDepth = 1 - Math.abs(v) * 0.55;
+    const edgeFactor = dimEdges ? edge * edge : edge;
+    const waveCrest = (Math.sin(phase) + 1) * 0.5;
+    const opacity = (0.16 + 0.68 * edgeFactor * rowDepth) * (0.55 + 0.45 * waveCrest);
+    const scale = 0.78 + 0.36 * e * waveCrest;
+
     return {
-      opacity: 0.14 + intensity * 0.86,
-      transform: [{ scale: 0.68 + intensity * 0.62 }]
+      opacity: Math.max(0.08, Math.min(0.95, opacity)),
+      transform: [
+        { translateX: x - diameter * 0.5 },
+        { translateY: y - diameter * 0.5 },
+        { scale }
+      ]
     };
   });
 
   return (
     <Animated.View
       style={[
-        styles.acousticDot,
-        { backgroundColor: row < 2 ? highColor : lowColor },
-        dotStyle
+        {
+          position: "absolute",
+          top: 0,
+          left: 0,
+          width: diameter,
+          height: diameter,
+          borderRadius: diameter * 0.5,
+          backgroundColor: color
+        },
+        animStyle
       ]}
     />
   );
@@ -220,55 +321,101 @@ const AcousticDotCell = memo(function AcousticDotCell({
 
 export const AcousticDotVisualizer = memo(function AcousticDotVisualizer({
   playing,
-  mode = "bilingual"
+  mode = "bilingual",
+  enabled = true,
+  rippleTrigger = 0,
+  rippleOrigin = 0.5
 }: {
   playing: boolean;
   mode?: "bilingual" | "target" | "blind" | "loop";
+  enabled?: boolean;
+  rippleTrigger?: number;
+  rippleOrigin?: number;
 }) {
-  const phase = useSharedValue(0);
+  const reducedMotion = useReducedMotion();
+  const [appActive, setAppActive] = useState(
+    () => (AppState.currentState ?? "active") === "active"
+  );
+  const widthVal = useSharedValue(300);
+  const clockSec = useSharedValue(0);
   const energy = useSharedValue(playing ? 1 : 0);
+  const rippleElapsed = useSharedValue(2);
+  const rippleOriginU = useSharedValue(0.5);
 
   useEffect(() => {
-    phase.value = withRepeat(
-      withTiming(1, { duration: 2400, easing: Easing.linear }),
-      -1,
-      false
-    );
-    return () => cancelAnimation(phase);
-  }, [phase]);
-
-  useEffect(() => {
-    energy.value = withTiming(playing ? 1 : 0, {
-      duration: 320,
-      easing: Easing.out(Easing.cubic)
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppActive(next === "active");
     });
-  }, [playing, energy]);
+    return () => sub.remove();
+  }, []);
 
-  const palette =
-    mode === "blind"
-      ? { low: "#818CF8", high: "#C084FC" }
-      : mode === "loop"
-        ? { low: "#FBBF24", high: "#34D399" }
-        : mode === "target"
-          ? { low: "#10B981", high: "#A7F3D0" }
-          : { low: "#10B981", high: "#38BDF8" };
+  const shouldAnimate = enabled && !reducedMotion && appActive && playing;
+
+  useEffect(() => {
+    if (shouldAnimate) {
+      // 从当前相位继续推进，不重置回 0（约 4.62s 一个完整 2π/1.36 周期）
+      const start = clockSec.value % 462;
+      clockSec.value = start;
+      clockSec.value = withRepeat(
+        withTiming(start + 462, { duration: 462_000, easing: Easing.linear }),
+        -1,
+        false
+      );
+      energy.value = withTiming(1, { duration: 220, easing: Easing.out(Easing.cubic) });
+    } else {
+      cancelAnimation(clockSec);
+      energy.value = withTiming(0, { duration: 200, easing: Easing.out(Easing.cubic) });
+    }
+    return () => {
+      cancelAnimation(clockSec);
+    };
+  }, [shouldAnimate, clockSec, energy]);
+
+  useEffect(() => {
+    if (!enabled || reducedMotion || rippleTrigger <= 0) return;
+    rippleOriginU.value = Math.max(0.05, Math.min(0.95, rippleOrigin));
+    rippleElapsed.value = 0.01;
+    rippleElapsed.value = withTiming(1.75, { duration: 1700, easing: Easing.linear });
+  }, [rippleTrigger, rippleOrigin, enabled, reducedMotion, rippleElapsed, rippleOriginU]);
+
+  const handleLayout = (e: LayoutChangeEvent) => {
+    const w = e.nativeEvent.layout.width;
+    if (w > 40) widthVal.value = w;
+  };
+
+  if (!enabled) {
+    return (
+      <View
+        accessible={false}
+        importantForAccessibility="no-hide-descendants"
+        pointerEvents="none"
+        style={styles.staticWaveBar}
+      >
+        <View style={[styles.staticWaveLine, playing && styles.staticWaveLineActive]} />
+      </View>
+    );
+  }
 
   return (
-    <View pointerEvents="none" style={styles.acousticGrid}>
-      {AC_ROWS.map((row) => (
-        <View key={row} style={styles.acousticRow}>
-          {AC_COLS.map((col) => (
-            <AcousticDotCell
-              key={`${row}-${col}`}
-              col={col}
-              energy={energy}
-              highColor={palette.high}
-              lowColor={palette.low}
-              phase={phase}
-              row={row}
-            />
-          ))}
-        </View>
+    <View
+      accessible={false}
+      importantForAccessibility="no-hide-descendants"
+      onLayout={handleLayout}
+      pointerEvents="none"
+      style={styles.waterWaveCanvas}
+    >
+      {WAVE_PARTICLES.map((spec) => (
+        <WaterWaveDot
+          key={spec.key}
+          clockSec={clockSec}
+          color={pickWaveParticleColor(spec.u, mode)}
+          dimEdges={mode === "blind"}
+          energy={energy}
+          rippleElapsed={rippleElapsed}
+          rippleOriginU={rippleOriginU}
+          spec={spec}
+          widthVal={widthVal}
+        />
       ))}
     </View>
   );
@@ -372,7 +519,7 @@ export const PulsePlayButton = memo(function PulsePlayButton({
           ]}
         >
           <AppIcon
-            color="#FFFFFF"
+            color="#080D1A"
             name={loading ? "refresh" : playing ? "pause" : "play"}
             size={Math.round(size * 0.46)}
           />
@@ -502,21 +649,24 @@ const styles = StyleSheet.create({
     height: 84,
     borderRadius: 42
   },
-  acousticGrid: {
+  waterWaveCanvas: {
     width: "100%",
-    gap: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 6
+    height: WAVE_HEIGHT,
+    overflow: "hidden"
   },
-  acousticRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between"
+  staticWaveBar: {
+    width: "100%",
+    height: 20,
+    justifyContent: "center",
+    paddingHorizontal: 8
   },
-  acousticDot: {
-    width: 6.5,
-    height: 6.5,
-    borderRadius: 3.25
+  staticWaveLine: {
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: "rgba(148, 163, 184, 0.25)"
+  },
+  staticWaveLineActive: {
+    backgroundColor: "#2DD4BF"
   },
   pulseHalo: {
     position: "absolute",

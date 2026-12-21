@@ -1,5 +1,5 @@
-// Timestamp: 2026-11-14 23:45
-import { useCallback, useState } from "react";
+// Timestamp: 2026-12-21 15:14
+import { useCallback, useRef, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -113,6 +113,7 @@ export default function SearchScreen() {
   const [error, setError] = useState<string | null>(null);
   /** 搜索结果里也标出「看了一半」——只加一条细进度条，小缩略图放不下文字 */
   const [progress, setProgress] = useState<Record<string, WatchProgress>>({});
+  const searchReqSeqRef = useRef(0);
 
   useFocusEffect(
     useCallback(() => {
@@ -127,6 +128,7 @@ export default function SearchScreen() {
     const q = keyword.trim();
     if (!q) return;
 
+    const seq = ++searchReqSeqRef.current;
     Keyboard.dismiss();
     setLoading(true);
     setError(null);
@@ -134,15 +136,17 @@ export default function SearchScreen() {
 
     try {
       const res = await searchVideos(q, { language: activeLang });
+      if (seq !== searchReqSeqRef.current) return;
       setVideos(res.videos ?? []);
       setNextPage(res.nextPageToken ?? "");
       if ((res.videos ?? []).length === 0) setError("没搜到结果,换个关键词试试");
     } catch (e) {
+      if (seq !== searchReqSeqRef.current) return;
       setVideos([]);
       setNextPage("");
       setError(e instanceof Error ? e.message : "搜索失败");
     } finally {
-      setLoading(false);
+      if (seq === searchReqSeqRef.current) setLoading(false);
     }
   }, [activeLang]);
 

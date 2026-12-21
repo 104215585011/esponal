@@ -1,7 +1,8 @@
-// Timestamp: 2026-12-21 13:38
+// Timestamp: 2026-12-21 14:49
 import { type ColorValue, StyleSheet, View } from "react-native";
 import { SymbolView } from "expo-symbols";
 import { Tabs } from "expo-router";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { colors } from "@/theme";
 
@@ -16,13 +17,16 @@ function TabIconWithDot({
 }) {
   return (
     <View style={styles.iconWrap}>
-      <SymbolView name={name as never} tintColor={color} size={21} />
+      <SymbolView name={name as never} tintColor={color} size={focused ? 22 : 20} />
       <View style={[styles.glowDot, focused && styles.glowDotActive]} />
     </View>
   );
 }
 
 export default function TabLayout() {
+  const insets = useSafeAreaInsets();
+  const bottomPad = Math.max(insets.bottom, 8);
+
   return (
     <Tabs
       screenOptions={{
@@ -30,16 +34,16 @@ export default function TabLayout() {
         tabBarActiveTintColor: colors.brand600,
         tabBarInactiveTintColor: colors.textTertiary,
         tabBarStyle: {
-          height: 64,
+          height: 56 + bottomPad,
           paddingTop: 6,
-          paddingBottom: 8,
+          paddingBottom: bottomPad,
           borderTopWidth: 1,
           borderTopColor: "rgba(148, 163, 184, 0.16)",
           backgroundColor: "#0C1426",
           elevation: 16
         },
         tabBarLabelStyle: {
-          fontSize: 10.5,
+          fontSize: 11.5,
           fontWeight: "700",
           marginTop: 1
         }

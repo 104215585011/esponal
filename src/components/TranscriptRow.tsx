@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-21 11:39
+// Timestamp: 2026-12-21 15:05
 import { memo, useMemo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
@@ -14,8 +14,13 @@ type TranscriptRowProps = {
   language?: LearningLanguage;
   active: boolean;
   onSeek: (start: number) => void;
-  onWordPress: (word: string, sentence: string) => void;
-  onPhrasePress: (phraseLemma: string, sentence: string) => void;
+  onWordPress: (word: string, sentence: string, startSec?: number, translation?: string | null) => void;
+  onPhrasePress: (
+    phraseLemma: string,
+    sentence: string,
+    startSec?: number,
+    translation?: string | null
+  ) => void;
 };
 
 type RenderSegment =
@@ -117,7 +122,7 @@ export const TranscriptRow = memo(function TranscriptRow({
                 return (
                   <Text
                     key={index}
-                    onPress={() => onPhrasePress(seg.span.lemma, text)}
+                    onPress={() => onPhrasePress(seg.span.lemma, text, start, translation)}
                     style={[
                       styles.text,
                       active && styles.textActive,
@@ -134,7 +139,7 @@ export const TranscriptRow = memo(function TranscriptRow({
               return (
                 <Text
                   key={index}
-                  onPress={() => onWordPress(seg.clean, text)}
+                  onPress={() => onWordPress(seg.clean, text, start, translation)}
                   style={[styles.text, active && styles.textActive]}
                   suppressHighlighting={false}
                 >
@@ -159,7 +164,7 @@ export const TranscriptRow = memo(function TranscriptRow({
                 <Pressable
                   key={span.lemma}
                   hitSlop={6}
-                  onPress={() => onPhrasePress(span.lemma, text)}
+                  onPress={() => onPhrasePress(span.lemma, text, start, translation)}
                   style={[styles.collocationChip, active && styles.collocationChipActive]}
                 >
                   <Text style={styles.collocationBadge}>搭配</Text>
@@ -178,7 +183,7 @@ export const TranscriptRow = memo(function TranscriptRow({
         {active && uniqueSpans.length > 0 ? (
           <Pressable
             hitSlop={8}
-            onPress={() => onPhrasePress(uniqueSpans[0].lemma, text)}
+            onPress={() => onPhrasePress(uniqueSpans[0].lemma, text, start, translation)}
             style={styles.phraseButton}
           >
             <Text style={styles.phraseButtonText}>查搭配</Text>

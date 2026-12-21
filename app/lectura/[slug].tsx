@@ -1,4 +1,4 @@
-// Timestamp: 2026-11-18 11:26
+// Timestamp: 2026-12-21 14:48
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   ActivityIndicator,
@@ -31,17 +31,41 @@ import { colors, radius, spacing } from "@/theme";
 type DisplayMode = "bilingual" | "target" | "zh";
 type PaperTheme = "white" | "warm" | "night";
 
-const PAPER_STYLES: Record<
-  PaperTheme,
-  { label: string; bg: string; card: string; text: string; sub: string; border: string }
-> = {
+interface PaperPalette {
+  label: string;
+  bg: string;
+  card: string;
+  text: string;
+  sub: string;
+  border: string;
+  link: string;
+  activeBg: string;
+  activeFg: string;
+  pillBg: string;
+  softBg: string;
+  softBorder: string;
+  paraActiveBg: string;
+  indigoBg: string;
+  indigoText: string;
+}
+
+const PAPER_STYLES: Record<PaperTheme, PaperPalette> = {
   white: {
     label: "白",
     bg: "#FFFFFF",
     card: "#F8FAFC",
     text: "#0F172A",
     sub: "#475569",
-    border: "#E2E8F0"
+    border: "#E2E8F0",
+    link: "#047857",
+    activeBg: "#047857",
+    activeFg: "#FFFFFF",
+    pillBg: "#EEF2F6",
+    softBg: "#ECFDF5",
+    softBorder: "#A7F3D0",
+    paraActiveBg: "rgba(4, 120, 87, 0.08)",
+    indigoBg: "#EEF2FF",
+    indigoText: "#3730A3"
   },
   warm: {
     label: "暖",
@@ -49,15 +73,33 @@ const PAPER_STYLES: Record<
     card: "#F5ECD7",
     text: "#3F3526",
     sub: "#6E5F47",
-    border: "#E7DABF"
+    border: "#E7DABF",
+    link: "#065F46",
+    activeBg: "#065F46",
+    activeFg: "#FFFFFF",
+    pillBg: "#EDE2C8",
+    softBg: "#E6F4EC",
+    softBorder: "#A7DFC6",
+    paraActiveBg: "rgba(6, 95, 70, 0.09)",
+    indigoBg: "#EAE8F8",
+    indigoText: "#3730A3"
   },
   night: {
     label: "夜",
     bg: "#13161B",
     card: "#1D222A",
     text: "#E5E7EB",
-    sub: "#9CA3AF",
-    border: "#2D333D"
+    sub: "#B3BCCD",
+    border: "#2D333D",
+    link: "#6EE7B7",
+    activeBg: "#34D399",
+    activeFg: "#080D1A",
+    pillBg: "rgba(255, 255, 255, 0.09)",
+    softBg: "rgba(16, 185, 129, 0.14)",
+    softBorder: "rgba(52, 211, 153, 0.32)",
+    paraActiveBg: "rgba(52, 211, 153, 0.12)",
+    indigoBg: "rgba(129, 140, 248, 0.16)",
+    indigoText: "#C7D2FE"
   }
 };
 
@@ -82,6 +124,7 @@ export default function LecturaReaderScreen() {
   const [error, setError] = useState<string | null>(null);
   const [lookupWord, setLookupWord] = useState<string | null>(null);
   const [lookupContext, setLookupContext] = useState<string | undefined>();
+  const [lookupParaIndex, setLookupParaIndex] = useState<number | null>(null);
   const [glossaryOpen, setGlossaryOpen] = useState(false);
   const [completed, setCompleted] = useState(false);
   const [completing, setCompleting] = useState(false);
@@ -109,11 +152,17 @@ export default function LecturaReaderScreen() {
   const fontSize = FONT_SIZES[fontSizeIdx] ?? 18;
 
   const targetResumeIndex = useMemo(() => {
+    const total = paragraphs.length;
+    const clampIdx = (idx: number) => {
+      if (!Number.isFinite(idx) || idx < 0) return 0;
+      if (total > 0 && idx >= total) return 0;
+      return idx;
+    };
     const parsed = typeof p === "string" ? Number.parseInt(p, 10) : Number.NaN;
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    if (Number.isFinite(parsed) && parsed >= 0) return clampIdx(parsed);
     const saved = story?.lastParagraphIndex ?? 0;
-    return saved > 0 ? saved : 0;
-  }, [p, story?.lastParagraphIndex]);
+    return saved > 0 ? clampIdx(saved) : 0;
+  }, [p, paragraphs.length, story?.lastParagraphIndex]);
 
   const persistProgress = useCallback(
     (paragraphIndex: number) => {
@@ -204,8 +253,11 @@ export default function LecturaReaderScreen() {
     return (
       <SafeAreaView style={[styles.center, { backgroundColor: theme.bg }]}>
         <Text style={[styles.errorText, { color: theme.text }]}>{error ?? "文章不存在"}</Text>
-        <Pressable onPress={() => router.back()} style={styles.backButtonWide}>
-          <Text style={styles.backButtonText}>返回</Text>
+        <Pressable
+          onPress={() => router.back()}
+          style={[styles.backButtonWide, { backgroundColor: theme.activeBg }]}
+        >
+          <Text style={[styles.backButtonText, { color: theme.activeFg }]}>返回</Text>
         </Pressable>
       </SafeAreaView>
     );
@@ -244,18 +296,23 @@ export default function LecturaReaderScreen() {
             }
             router.push({ pathname: "/listening/[slug]", params: { slug: story.slug } } as never);
           }}
-          style={styles.blindButton}
+          style={[styles.blindButton, { backgroundColor: theme.indigoBg }]}
         >
-          <Text style={styles.blindText}>{story.audioUrl ? "🎧 精听" : "🎧 盲听"}</Text>
+          <Text style={[styles.blindText, { color: theme.indigoText }]}>
+            {story.audioUrl ? "🎧 精听" : "🎧 盲听"}
+          </Text>
         </Pressable>
         <Pressable
           onPress={speech.togglePlayAll}
-          style={[styles.listenButton, speech.playingIndex !== null && styles.listenButtonOn]}
+          style={[
+            styles.listenButton,
+            { backgroundColor: speech.playingIndex !== null ? theme.activeBg : theme.softBg }
+          ]}
         >
           <Text
             style={[
               styles.listenText,
-              speech.playingIndex !== null && styles.listenTextOn
+              { color: speech.playingIndex !== null ? theme.activeFg : theme.link }
             ]}
           >
             {speech.playingIndex !== null ? "停止" : "全篇朗读"}
@@ -283,9 +340,17 @@ export default function LecturaReaderScreen() {
               <Pressable
                 key={mode.key}
                 onPress={() => setDisplayMode(mode.key)}
-                style={[styles.modePill, active && styles.modePillOn]}
+                style={[
+                  styles.modePill,
+                  { backgroundColor: active ? theme.activeBg : theme.pillBg }
+                ]}
               >
-                <Text style={[styles.modePillText, active && styles.modePillTextOn]}>
+                <Text
+                  style={[
+                    styles.modePillText,
+                    { color: active ? theme.activeFg : theme.text }
+                  ]}
+                >
                   {mode.label}
                 </Text>
               </Pressable>
@@ -296,7 +361,7 @@ export default function LecturaReaderScreen() {
         <View style={styles.appearanceGroup}>
           <Pressable
             onPress={() => setFontSizeIdx((prev) => (prev + 1) % FONT_SIZES.length)}
-            style={styles.smallPill}
+            style={[styles.smallPill, { backgroundColor: theme.pillBg }]}
           >
             <Text style={[styles.smallPillText, { color: theme.text }]}>字号 {fontSize}</Text>
           </Pressable>
@@ -306,7 +371,7 @@ export default function LecturaReaderScreen() {
               const next = order[(order.indexOf(paper) + 1) % order.length];
               setPaper(next);
             }}
-            style={styles.smallPill}
+            style={[styles.smallPill, { backgroundColor: theme.pillBg }]}
           >
             <Text style={[styles.smallPillText, { color: theme.text }]}>
               {theme.label}底
@@ -321,7 +386,14 @@ export default function LecturaReaderScreen() {
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.badges}>
-          <Text style={styles.levelBadge}>{story.level ?? "难度待确认"}</Text>
+          <Text
+            style={[
+              styles.levelBadge,
+              { backgroundColor: theme.softBg, color: theme.link }
+            ]}
+          >
+            {story.level ?? "难度待确认"}
+          </Text>
           <Text style={[styles.metaText, { color: theme.sub }]}>
             {story.source} · {story.topic ? `${story.topic} · ` : ""}约 {story.durationMin} 分钟 ·{" "}
             {story.isFullText === false ? "节选" : "全文"} ·{" "}
@@ -330,8 +402,8 @@ export default function LecturaReaderScreen() {
         </View>
 
         {targetResumeIndex > 0 ? (
-          <View style={styles.resumeBanner}>
-            <Text style={styles.resumeBannerText}>
+          <View style={[styles.resumeBanner, { backgroundColor: theme.indigoBg }]}>
+            <Text style={[styles.resumeBannerText, { color: theme.indigoText }]}>
               已定位到上次阅读的第 {targetResumeIndex + 1} 段
             </Text>
           </View>
@@ -364,22 +436,29 @@ export default function LecturaReaderScreen() {
                 }
               } as never)
             }
-            style={styles.podcastCard}
+            style={[
+              styles.podcastCard,
+              { backgroundColor: theme.softBg, borderColor: theme.softBorder }
+            ]}
           >
             <View style={styles.podcastCardBody}>
-              <Text style={styles.podcastCardTitle}>🎧 打开博客原声 + 双语字幕</Text>
-              <Text style={styles.podcastCardHint}>
+              <Text style={[styles.podcastCardTitle, { color: theme.link }]}>
+                🎧 打开博客原声 + 双语字幕
+              </Text>
+              <Text style={[styles.podcastCardHint, { color: theme.sub }]}>
                 带进度拖拽、倍速、30s 循环与原声精听
               </Text>
             </View>
-            <Text style={styles.podcastCardArrow}>›</Text>
+            <Text style={[styles.podcastCardArrow, { color: theme.link }]}>›</Text>
           </Pressable>
         ) : null}
 
         {translating && displayMode !== "target" && translations.length === 0 ? (
-          <View style={styles.translatingBanner}>
-            <ActivityIndicator color={colors.brand600} size="small" />
-            <Text style={styles.translatingText}>正在生成流畅中文对照译文…</Text>
+          <View style={[styles.translatingBanner, { backgroundColor: theme.softBg }]}>
+            <ActivityIndicator color={theme.link} size="small" />
+            <Text style={[styles.translatingText, { color: theme.link }]}>
+              正在生成流畅中文对照译文…
+            </Text>
           </View>
         ) : null}
 
@@ -409,7 +488,7 @@ export default function LecturaReaderScreen() {
               style={[
                 styles.paraWrap,
                 { borderBottomColor: theme.border },
-                isSpeaking && styles.paraActive
+                isSpeaking && [styles.paraActive, { backgroundColor: theme.paraActiveBg }]
               ]}
             >
               {displayMode !== "zh" ? (
@@ -421,6 +500,7 @@ export default function LecturaReaderScreen() {
                     persistProgress(index);
                     setLookupWord(word);
                     setLookupContext(paragraph);
+                    setLookupParaIndex(index);
                   }}
                   text={paragraph}
                   textColor={theme.text}
@@ -432,6 +512,7 @@ export default function LecturaReaderScreen() {
                   style={[
                     styles.zhParagraph,
                     {
+                      borderLeftColor: theme.link,
                       color: theme.sub,
                       fontSize: Math.max(14, fontSize - 2),
                       lineHeight: Math.round(Math.max(14, fontSize - 2) * 1.62)
@@ -450,9 +531,17 @@ export default function LecturaReaderScreen() {
                     if (isSpeaking) speech.stop();
                     else speech.playParagraph(index);
                   }}
-                  style={[styles.paraPlayChip, isSpeaking && styles.paraPlayChipOn]}
+                  style={[
+                    styles.paraPlayChip,
+                    { backgroundColor: isSpeaking ? theme.activeBg : theme.pillBg }
+                  ]}
                 >
-                  <Text style={[styles.paraPlayChipText, isSpeaking && styles.paraPlayChipTextOn]}>
+                  <Text
+                    style={[
+                      styles.paraPlayChipText,
+                      { color: isSpeaking ? theme.activeFg : theme.text }
+                    ]}
+                  >
                     {isSpeaking ? "■ 停止朗读" : "🔊 听本段"}
                   </Text>
                 </Pressable>
@@ -470,7 +559,9 @@ export default function LecturaReaderScreen() {
               <Text style={[styles.glossaryTitle, { color: theme.text }]}>
                 生词表 · {story.glossary.length}
               </Text>
-              <Text style={styles.glossaryToggle}>{glossaryOpen ? "收起" : "展开"}</Text>
+              <Text style={[styles.glossaryToggle, { color: theme.link }]}>
+                {glossaryOpen ? "收起" : "展开"}
+              </Text>
             </Pressable>
 
             {glossaryOpen
@@ -483,6 +574,7 @@ export default function LecturaReaderScreen() {
                         .replace(/[^\wÄÖÜäöüßÁÉÍÓÚÜÑáéíóúüñ]/g, "");
                       setLookupWord(cleanTerm || item.word);
                       setLookupContext(undefined);
+                      setLookupParaIndex(null);
                     }}
                     style={[styles.glossaryRow, { borderTopColor: theme.border }]}
                   >
@@ -508,9 +600,13 @@ export default function LecturaReaderScreen() {
               <Pressable
                 disabled={completing}
                 onPress={() => void handleMarkCompleted()}
-                style={[styles.completeBtn, completing && styles.completeBtnDisabled]}
+                style={[
+                  styles.completeBtn,
+                  { backgroundColor: theme.activeBg },
+                  completing && styles.completeBtnDisabled
+                ]}
               >
-                <Text style={styles.completeBtnText}>
+                <Text style={[styles.completeBtnText, { color: theme.activeFg }]}>
                   {completing ? "正在保存…" : "✓ 读完了"}
                 </Text>
               </Pressable>
@@ -518,9 +614,16 @@ export default function LecturaReaderScreen() {
           ) : (
             <View style={styles.completedWrap}>
               <View style={styles.completedBadgeRow}>
-                <Text style={styles.completedBadge}>✓ 本篇已读完</Text>
+                <Text
+                  style={[
+                    styles.completedBadge,
+                    { backgroundColor: theme.softBg, color: theme.link }
+                  ]}
+                >
+                  ✓ 本篇已读完
+                </Text>
                 <Pressable onPress={() => router.back()}>
-                  <Text style={styles.backToListLink}>返回列表</Text>
+                  <Text style={[styles.backToListLink, { color: theme.link }]}>返回列表</Text>
                 </Pressable>
               </View>
 
@@ -532,19 +635,26 @@ export default function LecturaReaderScreen() {
                       params: { slug: nextRec.slug, lang: materialLang }
                     } as never)
                   }
-                  style={styles.nextRecCard}
+                  style={[
+                    styles.nextRecCard,
+                    { backgroundColor: theme.softBg, borderColor: theme.softBorder }
+                  ]}
                 >
-                  <Text style={styles.nextRecReason}>为你推荐下一篇 · {nextRec.reasonZh}</Text>
-                  <Text style={styles.nextRecTitle}>{nextRec.titleZh}</Text>
-                  <Text style={styles.nextRecSummary} numberOfLines={2}>
+                  <Text style={[styles.nextRecReason, { color: theme.link }]}>
+                    为你推荐下一篇 · {nextRec.reasonZh}
+                  </Text>
+                  <Text style={[styles.nextRecTitle, { color: theme.text }]}>
+                    {nextRec.titleZh}
+                  </Text>
+                  <Text style={[styles.nextRecSummary, { color: theme.sub }]} numberOfLines={2}>
                     {nextRec.summaryZh}
                   </Text>
-                  <Text style={styles.nextRecMeta}>
+                  <Text style={[styles.nextRecMeta, { color: theme.sub }]}>
                     {nextRec.level ?? "难度待确认"} · {nextRec.topic} · 约 {nextRec.durationMin}{" "}
                     分钟 · {nextRec.sourceLabel}
                   </Text>
                   {nextRec.matchedWords.length > 0 ? (
-                    <Text style={styles.nextRecWords}>
+                    <Text style={[styles.nextRecWords, { color: theme.indigoText }]}>
                       复现生词：{nextRec.matchedWords.join("、")}
                     </Text>
                   ) : null}
@@ -558,9 +668,16 @@ export default function LecturaReaderScreen() {
       <LookupSheet
         context={lookupContext}
         language={materialLang}
-        onClose={() => setLookupWord(null)}
+        onClose={() => {
+          setLookupWord(null);
+          setLookupParaIndex(null);
+        }}
         sourceType="lectura"
-        sourceUrl={`lectura://${String(slug)}`}
+        sourceUrl={
+          lookupParaIndex !== null
+            ? `lectura://${String(slug)}#p${lookupParaIndex}`
+            : `lectura://${String(slug)}`
+        }
         word={lookupWord}
       />
     </SafeAreaView>

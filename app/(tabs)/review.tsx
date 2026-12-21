@@ -41,15 +41,17 @@ type ReviewView = "hub" | "session" | "starter";
 type PracticeMode = "context" | "cloze" | "audio";
 type SessionKind = "recent" | "due" | "quick5";
 
+// Timestamp: 2026-12-21 15:08
 const RATING_BUTTONS: Array<{
   rating: ReviewRating;
   label: string;
   color: string;
+  textColor: string;
 }> = [
-  { rating: "Again", label: "忘了", color: "#DC2626" },
-  { rating: "Hard", label: "困难", color: "#EA580C" },
-  { rating: "Good", label: "良好", color: colors.brand500 },
-  { rating: "Easy", label: "简单", color: "#0284C7" }
+  { rating: "Again", label: "忘了", color: "#DC2626", textColor: "#FFFFFF" },
+  { rating: "Hard", label: "费劲", color: "#D97706", textColor: "#FFFFFF" },
+  { rating: "Good", label: "记得", color: colors.brand500, textColor: "#080D1A" },
+  { rating: "Easy", label: "很熟", color: "#0284C7", textColor: "#FFFFFF" }
 ];
 
 const TALK_CHAR_BY_LANG: Record<LearningLanguage, string> = {
@@ -75,10 +77,12 @@ function speakEs(text: string) {
  */
 export default function ReviewScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ tab?: string }>();
+  const params = useLocalSearchParams<{ tab?: string; start?: string }>();
   const [subTab, setSubTab] = useState<ReviewTab>(
     params.tab === "vocab" ? "vocab" : params.tab === "phrases" ? "phrases" : "queue"
   );
+  const consumedStartRef = useRef<string | null>(null);
+  const gradingLockRef = useRef(false);
 
   useEffect(() => {
     if (params.tab === "vocab" || params.tab === "phrases" || params.tab === "queue") {
@@ -222,11 +226,34 @@ export default function ReviewScreen() {
     }
   }, [subTab, reviewView, mode, recallActive, flipped, prefs.autoSpeakReview, queue, index]);
 
+  // 一次性消费首页直达参数 /review?tab=queue&start=quick5（P3-A2）
+  useEffect(() => {
+    if (params.start !== "quick5") {
+      consumedStartRef.current = null;
+      return;
+    }
+    if (subTab !== "queue") return;
+    const tokenKey = `${prefs.learningLang}:quick5`;
+    if (consumedStartRef.current === tokenKey) return;
+    consumedStartRef.current = tokenKey;
+    try {
+      router.setParams({ start: undefined } as never);
+    } catch {
+      // ignore if router param clear unavailable
+    }
+    // 已有未完成的一轮会话时优先回到原卡，不重置队列
+    if (reviewView === "session" && queue.length > 0 && index < queue.length) {
+      return;
+    }
+    void startSession("quick5");
+  }, [params.start, subTab, prefs.learningLang, reviewView, queue.length, index, router, startSession]);
+
   const handleGrade = useCallback(
     async (rating: ReviewRating) => {
       const word = queue[index];
-      if (!word || grading) return;
+      if (!word || grading || gradingLockRef.current) return;
 
+      gradingLockRef.current = true;
       setGrading(rating);
       try {
         const result = await gradeReviewWord(word.id, rating, word.itemType ?? "word");
@@ -257,6 +284,7 @@ export default function ReviewScreen() {
       } catch (e) {
         setError(e instanceof Error ? e.message : "评分失败,请重试");
       } finally {
+        gradingLockRef.current = false;
         setGrading(null);
       }
     },
@@ -265,7 +293,8 @@ export default function ReviewScreen() {
 
   const handleQuickKnown = useCallback(async () => {
     const word = queue[index];
-    if (!word || grading) return;
+    if (!word || grading || gradingLockRef.current) return;
+    gradingLockRef.current = true;
     setGrading("Easy");
     try {
       await markVocabStatus(word.id, "KNOWN", word.itemType ?? "word");
@@ -278,6 +307,7 @@ export default function ReviewScreen() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "操作失败");
     } finally {
+      gradingLockRef.current = false;
       setGrading(null);
     }
   }, [queue, index, grading, sessionKind]);
@@ -846,7 +876,7 @@ export default function ReviewScreen() {
                   }}
                   style={styles.startRecallBtn}
                 >
-                  <Text style={styles.ratingText}>遮住答案 · 试着回想一次</Text>
+                  <Text style={styles.brandPrimaryText}>遮住答案 · 试着回想一次</Text>
                 </Pressable>
               </>
             ) : (
@@ -960,7 +990,7 @@ export default function ReviewScreen() {
 
                     {reinforcing ? (
                       <Pressable onPress={advanceReinforce} style={styles.reinforceButton}>
-                        <Text style={styles.ratingText}>
+                        <Text style={styles.brandPrimaryText}>
                           {index + 1 >= queue.length ? "记住了,收工" : "记住了,下一个"}
                         </Text>
                       </Pressable>
@@ -977,7 +1007,9 @@ export default function ReviewScreen() {
                               grading === btn.rating && styles.ratingButtonActive
                             ]}
                           >
-                            <Text style={styles.ratingText}>{btn.label}</Text>
+                            <Text style={[styles.ratingText, { color: btn.textColor }]}>
+                              {btn.label}
+                            </Text>
                           </Pressable>
                         ))}
                       </View>
@@ -1125,7 +1157,7 @@ const styles = StyleSheet.create({
   hubHeroPill: {
     fontSize: 11,
     fontWeight: "800",
-    color: "#fff",
+    color: "#080D1A",
     backgroundColor: colors.brand500,
     paddingHorizontal: 9,
     paddingVertical: 3,
@@ -1186,7 +1218,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.brand500
   },
-  retryText: { fontSize: 14, fontWeight: "700", color: "#fff" },
+  retryText: { fontSize: 14, fontWeight: "800", color: "#080D1A" },
   doneEmoji: { fontSize: 44 },
   doneTitle: { fontSize: 18, fontWeight: "700", color: colors.text },
   doneText: { fontSize: 13.5, color: colors.textSecondary, textAlign: "center", lineHeight: 20 },
@@ -1269,7 +1301,7 @@ const styles = StyleSheet.create({
     borderColor: colors.brand500
   },
   modePillText: { fontSize: 11.5, fontWeight: "600", color: colors.textSecondary },
-  modePillTextOn: { color: "#fff" },
+  modePillTextOn: { color: "#080D1A", fontWeight: "700" },
   body: {
     flexGrow: 1,
     paddingHorizontal: spacing.xl,
@@ -1457,6 +1489,7 @@ const styles = StyleSheet.create({
   },
   ratingButtonActive: { opacity: 0.6 },
   ratingText: { fontSize: 13.5, fontWeight: "700", color: "#fff" },
+  brandPrimaryText: { fontSize: 14, fontWeight: "800", color: "#080D1A" },
   knownSkipBtn: {
     marginTop: spacing.md,
     paddingVertical: 10,

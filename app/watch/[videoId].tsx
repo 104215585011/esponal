@@ -64,13 +64,19 @@ import { colors, radius, spacing } from "@/theme";
 const RATE_STEPS = [0.75, 1, 1.25, 1.5];
 
 export default function WatchPlayerScreen() {
-  const { videoId, title, channelTitle, thumbnail, lang } = useLocalSearchParams<{
+  const { videoId, title, channelTitle, thumbnail, lang, t } = useLocalSearchParams<{
     videoId: string;
     title?: string;
     channelTitle?: string;
     thumbnail?: string;
     lang?: string;
+    t?: string;
   }>();
+  const explicitStartSec = useMemo(() => {
+    if (typeof t !== "string" || !t.trim()) return null;
+    const n = Number(t);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  }, [t]);
   const explicitParamLang = normalizeSupportedLang(typeof lang === "string" ? lang : undefined);
   const [materialLang, setMaterialLang] = useState<LearningLanguage>(() => {
     const cachedLang = videoId ? getWatchProgress(String(videoId))?.language : undefined;
@@ -116,6 +122,14 @@ export default function WatchPlayerScreen() {
   const [error, setError] = useState<string | null>(null);
   const [lookupWord, setLookupWord] = useState<string | null>(null);
   const [lookupContext, setLookupContext] = useState<string | undefined>();
+  const [lookupTranslation, setLookupTranslation] = useState<string | undefined>();
+  const [lookupTimestampSec, setLookupTimestampSec] = useState<number | undefined>();
+  const pausedByLookupRef = useRef<{ paused: boolean; videoId: string }>({
+    paused: false,
+    videoId: ""
+  });
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
   const [follow, setFollow] = useState(true);
   /** 单句循环:当前字幕句播完自动跳回句首(学语言刚需) */
   const [loop, setLoop] = useState(false);
@@ -202,8 +216,15 @@ export default function WatchPlayerScreen() {
     };
   }, [videoId, materialLang, subtitleRetryTick]);
 
-  // 续播:先读本地（立刻可用）,再问服务端要一份（换设备时靠它把进度带过来）
+  // 续播:显式深链参数 t 优先于历史续播；否则读本地再同步服务端
   useEffect(() => {
+    if (explicitStartSec !== null) {
+      resumedRef.current = false;
+      setResumeAt(explicitStartSec);
+      setResumeNotice(null);
+      return;
+    }
+
     // 若是从悬浮 PiP 回到同一部正在播的视频，不要再跳回历史位置
     if (activeVideo?.videoId === String(videoId) && currentTimeRef.current > 2) {
       resumedRef.current = true;
@@ -554,24 +575,63 @@ export default function WatchPlayerScreen() {
     [activeIndex, cues, seekTo]
   );
 
-  // 点词或点固定搭配查词时：先自动暂停视频，再打开查词面板
+  // 点词或点固定搭配查词时：冻结该行精确秒数与译文；仅在原本播放时记下由查词触发的暂停
   const handleWordPress = useCallback(
-    (word: string, sentence: string) => {
-      setPlaying(false);
+    (word: string, sentence: string, startSec?: number, translated?: string | null) => {
+      pausedByLookupRef.current = {
+        paused: playingRef.current,
+        videoId: String(videoId ?? "")
+      };
+      if (playingRef.current) {
+        setPlaying(false);
+      }
       setLookupWord(word);
       setLookupContext(sentence);
+      setLookupTranslation(translated ?? undefined);
+      setLookupTimestampSec(
+        typeof startSec === "number" && Number.isFinite(startSec) && startSec >= 0
+          ? Math.floor(startSec)
+          : undefined
+      );
     },
-    [setPlaying]
+    [setPlaying, videoId]
   );
 
   const handlePhrasePress = useCallback(
-    (phraseLemma: string, sentence: string) => {
-      setPlaying(false);
+    (phraseLemma: string, sentence: string, startSec?: number, translated?: string | null) => {
+      pausedByLookupRef.current = {
+        paused: playingRef.current,
+        videoId: String(videoId ?? "")
+      };
+      if (playingRef.current) {
+        setPlaying(false);
+      }
       setLookupWord(phraseLemma);
       setLookupContext(sentence);
+      setLookupTranslation(translated ?? undefined);
+      setLookupTimestampSec(
+        typeof startSec === "number" && Number.isFinite(startSec) && startSec >= 0
+          ? Math.floor(startSec)
+          : undefined
+      );
     },
-    [setPlaying]
+    [setPlaying, videoId]
   );
+
+  const handleCloseLookup = useCallback(() => {
+    setLookupWord(null);
+    setLookupTranslation(undefined);
+    setLookupTimestampSec(undefined);
+    if (
+      pausedByLookupRef.current.paused &&
+      pausedByLookupRef.current.videoId === String(videoId ?? "")
+    ) {
+      pausedByLookupRef.current = { paused: false, videoId: "" };
+      setPlaying(true);
+    } else {
+      pausedByLookupRef.current = { paused: false, videoId: "" };
+    }
+  }, [setPlaying, videoId]);
 
   if (!videoId) {
     return (
@@ -850,12 +910,34 @@ export default function WatchPlayerScreen() {
         />
       )}
 
+      {!follow && activeIndex >= 0 && cues.length > 0 && !loading && !error ? (
+        <Pressable
+          onPress={() => {
+            setFollow(true);
+            try {
+              listRef.current?.scrollToIndex({
+                index: activeIndex,
+                animated: true,
+                viewPosition: 0.35
+              });
+            } catch {
+              // ignore
+            }
+          }}
+          style={styles.backToCuePill}
+        >
+          <Text style={styles.backToCueText}>回到当前句</Text>
+        </Pressable>
+      ) : null}
+
       <LookupSheet
         context={lookupContext}
         language={materialLang}
-        onClose={() => setLookupWord(null)}
+        onClose={handleCloseLookup}
         sourceType="video"
         sourceUrl={`youtube://${String(videoId)}`}
+        timestampSec={lookupTimestampSec}
+        translatedSentence={lookupTranslation}
         word={lookupWord}
       />
 
@@ -1199,5 +1281,25 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.brand50
   },
-  retryButtonText: { fontSize: 13, fontWeight: "700", color: colors.brand700 }
+  retryButtonText: { fontSize: 13, fontWeight: "700", color: colors.brand700 },
+  backToCuePill: {
+    position: "absolute",
+    right: 16,
+    bottom: 22,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: radius.pill,
+    backgroundColor: colors.brand500,
+    shadowColor: "#10B981",
+    shadowOpacity: 0.42,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 6,
+    zIndex: 20
+  },
+  backToCueText: {
+    fontSize: 12.5,
+    fontWeight: "800",
+    color: "#080D1A"
+  }
 });

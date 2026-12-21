@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-21 11:38
+// Timestamp: 2026-12-21 15:00
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -16,7 +16,8 @@ import { useFocusEffect, useRouter } from "expo-router";
 
 import { useAuth } from "@/auth/AuthProvider";
 import { fetchAccountLanguage, updateAccountLanguage } from "@/api/account";
-import { fetchReviewQueue } from "@/api/review";
+import { fetchLecturaFeed, type LecturaContinueItem } from "@/api/lectura";
+import { fetchReviewQueue, type DueWord } from "@/api/review";
 import {
   fetchVocabStats,
   fetchWatchHistory,
@@ -25,7 +26,10 @@ import {
 } from "@/api/stats";
 import { AppIcon, type AppIconName } from "@/components/AppIcon";
 import { LuminousDotField } from "@/components/LuminousEffects";
+import { YesterdayWordCard } from "@/components/YesterdayWordCard";
+import { useBackgroundMedia } from "@/context/BackgroundMediaContext";
 import { usePreferences } from "@/hooks/usePreferences";
+import { selectAndroidHomePrimaryAction } from "@/lib/homeResume";
 import {
   LEARNING_LANGUAGE_OPTIONS,
   updatePreferences,
@@ -213,6 +217,7 @@ const BUCKET_COLORS = ["#D6EFE3", "#A7DFC6", "#5EC79B", colors.brand600];
 export default function HomeScreen() {
   const router = useRouter();
   const { user } = useAuth();
+  const { activeVideo, videoPlaying, activePodcast, podcastStatus } = useBackgroundMedia();
   const prefs = usePreferences();
   const activeLang = prefs.learningLang;
   const activeLangMeta =
@@ -220,10 +225,13 @@ export default function HomeScreen() {
     LEARNING_LANGUAGE_OPTIONS[0];
   const visibleTools = useMemo(() => getQuickTools(activeLang), [activeLang]);
 
+  const [quick5Count, setQuick5Count] = useState<number | null>(null);
+  const [recentWords, setRecentWords] = useState<DueWord[]>([]);
   const [due, setDue] = useState<number | null>(null);
   const [stats, setStats] = useState<VocabStats | null>(null);
   const [history, setHistory] = useState<WatchHistoryItem[]>([]);
   const [allHistory, setAllHistory] = useState<WatchHistoryItem[]>([]);
+  const [lecturaContinue, setLecturaContinue] = useState<LecturaContinueItem | null>(null);
   const [historyScope, setHistoryScope] = useState<"active" | "all">("active");
   const [langModalOpen, setLangModalOpen] = useState(false);
   const [progress, setProgress] = useState<Record<string, WatchProgress>>({});
@@ -231,40 +239,62 @@ export default function HomeScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const reqSeqRef = useRef(0);
   const latestLangRef = useRef(activeLang);
+  const userIdRef = useRef(user?.id ?? null);
   latestLangRef.current = activeLang;
+  userIdRef.current = user?.id ?? null;
 
   const load = useCallback(async (isRefresh = false, langOverride?: LearningLanguage) => {
     const seq = ++reqSeqRef.current;
     const targetLang = langOverride ?? latestLangRef.current;
+    const targetUserId = userIdRef.current;
     if (isRefresh) setRefreshing(true);
 
     await loadWatchProgress();
 
-    const [queueRes, statsRes, historyRes, allHistoryRes] = await Promise.allSettled([
-      fetchReviewQueue(20, targetLang),
+    const [queueRes, statsRes, historyRes, allHistoryRes, lecturaRes] = await Promise.allSettled([
+      fetchReviewQueue(20, targetLang, targetLang === "es" ? "recent" : "all"),
       fetchVocabStats(targetLang),
       fetchWatchHistory(6, { lang: targetLang }),
-      fetchWatchHistory(12, { all: true })
+      fetchWatchHistory(12, { all: true }),
+      fetchLecturaFeed(false, targetLang)
     ]);
 
-    if (seq !== reqSeqRef.current || targetLang !== latestLangRef.current) {
+    if (
+      seq !== reqSeqRef.current ||
+      targetLang !== latestLangRef.current ||
+      targetUserId !== userIdRef.current
+    ) {
       return;
     }
 
-    if (queueRes.status === "fulfilled") setDue(queueRes.value.totalDue ?? 0);
+    if (queueRes.status === "fulfilled") {
+      setDue(queueRes.value.totalDue ?? 0);
+      setQuick5Count(queueRes.value.counts?.quick5 ?? 0);
+      setRecentWords(queueRes.value.dueWords ?? []);
+    }
     if (statsRes.status === "fulfilled") setStats(statsRes.value);
 
     if (historyRes.status === "fulfilled") {
       setHistory(historyRes.value);
       historyRes.value.forEach((item) => {
         if (typeof item.position === "number" && item.position > 0) {
-          adoptServerProgress(item.videoId, item.position, item.duration ?? 0);
+          adoptServerProgress(
+            item.videoId,
+            item.position,
+            item.duration ?? 0,
+            item.language ?? targetLang,
+            targetUserId ?? undefined
+          );
         }
       });
     }
 
     if (allHistoryRes.status === "fulfilled") {
       setAllHistory(allHistoryRes.value);
+    }
+
+    if (lecturaRes.status === "fulfilled") {
+      setLecturaContinue(lecturaRes.value.continueReading ?? null);
     }
 
     setProgress(getAllWatchProgress());
@@ -296,8 +326,11 @@ export default function HomeScreen() {
       if (nextLang === activeLang) return;
       latestLangRef.current = nextLang;
       setDue(null);
+      setQuick5Count(null);
+      setRecentWords([]);
       setStats(null);
       setHistory([]);
+      setLecturaContinue(null);
       setHistoryScope("active");
       setLoading(true);
       void updatePreferences({ learningLang: nextLang });
@@ -309,10 +342,49 @@ export default function HomeScreen() {
     [activeLang, load]
   );
 
-  const displayedHistory = useMemo(
-    () => (historyScope === "all" ? allHistory : history),
-    [historyScope, allHistory, history]
+  const primaryAction = useMemo(
+    () =>
+      selectAndroidHomePrimaryAction({
+        activeLang,
+        langLabel: activeLangMeta.label,
+        langShortLabel: activeLangMeta.shortLabel,
+        userId: user?.id ?? null,
+        activeVideo,
+        videoPlaying,
+        activePodcast,
+        podcastPlaying: podcastStatus.playing,
+        videoHistory: history,
+        localProgress: progress,
+        lecturaContinue,
+        quick5Count: quick5Count ?? 0
+      }),
+    [
+      activeLang,
+      activeLangMeta.label,
+      activeLangMeta.shortLabel,
+      user?.id,
+      activeVideo,
+      videoPlaying,
+      activePodcast,
+      podcastStatus.playing,
+      history,
+      progress,
+      lecturaContinue,
+      quick5Count
+    ]
   );
+
+  // 去重：若主卡已展示某条视频，则下方「接着看」不再重复展示同一条（按 02-android.md P2）
+  const displayedHistory = useMemo(() => {
+    const base = historyScope === "all" ? allHistory : history;
+    if (
+      historyScope === "active" &&
+      (primaryAction.kind === "video" || primaryAction.kind === "live-video")
+    ) {
+      return base.filter((item) => item.videoId !== primaryAction.videoId);
+    }
+    return base;
+  }, [historyScope, allHistory, history, primaryAction]);
 
   const totalSaved = stats?.totalSaved ?? 0;
   const weeklyNew = stats?.weeklyNew ?? 0;
@@ -320,14 +392,87 @@ export default function HomeScreen() {
   const mastered = buckets.find((b) => b.label.includes("6"))?.count ?? 0;
   const bucketTotal = buckets.reduce((sum, b) => sum + b.count, 0);
 
-  const resumeItem = history[0] ?? null;
-  const resumeSaved = resumeItem ? progress[resumeItem.videoId] : undefined;
-  const canResume = Boolean(resumeItem && shouldResume(resumeSaved));
+  const handlePrimaryPress = useCallback(() => {
+    switch (primaryAction.kind) {
+      case "live-video":
+        router.push({
+          pathname: "/watch/[videoId]",
+          params: {
+            videoId: primaryAction.video.videoId,
+            title: primaryAction.video.title,
+            channelTitle: primaryAction.video.channelTitle ?? "",
+            thumbnail: primaryAction.video.thumbnail ?? "",
+            lang: activeLang
+          }
+        } as never);
+        return;
+      case "live-podcast":
+        router.push({
+          pathname: "/listening/podcast",
+          params: {
+            id: primaryAction.podcast.id ?? "",
+            title: primaryAction.podcast.title,
+            showTitle: primaryAction.podcast.showTitle,
+            level: primaryAction.podcast.level ?? "A2-B1",
+            audioUrl: primaryAction.podcast.rawAudioUrl,
+            description: primaryAction.podcast.description ?? "",
+            durationSec: primaryAction.podcast.durationSec
+              ? String(primaryAction.podcast.durationSec)
+              : "",
+            coverUrl: primaryAction.podcast.coverUrl ?? "",
+            link: primaryAction.podcast.link ?? ""
+          }
+        } as never);
+        return;
+      case "video":
+        router.push({
+          pathname: "/watch/[videoId]",
+          params: {
+            videoId: primaryAction.video.videoId,
+            title: primaryAction.video.title,
+            channelTitle: primaryAction.video.channelTitle,
+            thumbnail: primaryAction.video.thumbnail ?? "",
+            lang: primaryAction.video.language ?? activeLang
+          }
+        } as never);
+        return;
+      case "lectura":
+        router.push({
+          pathname: "/lectura/[slug]",
+          params: {
+            slug: primaryAction.story.slug,
+            lang: primaryAction.story.language ?? activeLang,
+            p: String(primaryAction.story.lastParagraphIndex)
+          }
+        } as never);
+        return;
+      case "quick5":
+        router.push({
+          pathname: "/review",
+          params: { tab: "queue", start: "quick5" }
+        } as never);
+        return;
+      case "starter-story":
+        router.push({
+          pathname: "/lectura/[slug]",
+          params: {
+            slug: primaryAction.slug,
+            lang: primaryAction.lang,
+            p: String(primaryAction.paragraphIndex)
+          }
+        } as never);
+        return;
+      case "browse":
+        router.push(primaryAction.href as never);
+        return;
+    }
+  }, [primaryAction, router, activeLang]);
+
+  const safeQuick5 = Math.max(0, Math.min(5, quick5Count ?? 0));
+  const showSecondaryQuickReview = primaryAction.kind !== "quick5";
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
-      {/* 深空极光 · 呼吸光球与光炫波点背景 */}
-      <LuminousDotField accent="emerald" height={340} />
       <ScrollView
         contentContainerStyle={styles.scroll}
         refreshControl={
@@ -379,73 +524,64 @@ export default function HomeScreen() {
           {user?.name ? `, ${user.name}` : ""} · 当前学习{activeLangMeta.label}
         </Text>
 
-        {/* 主引导卡：泛听泛读优先 + 温和复习联动 */}
+        {/* 唯一优先行动主卡：单层主卡星点极光（02-android.md P2 + 05-motion.md） */}
         <View style={styles.heroCard}>
           <LuminousDotField accent="emerald" height={210} />
-          <Text style={styles.heroEyebrow}>
-            IMMERSION · {activeLangMeta.label}泛听泛读
+          <Text style={styles.heroEyebrow}>{primaryAction.eyebrow}</Text>
+          <Text numberOfLines={2} style={styles.heroTitle}>
+            {primaryAction.title}
           </Text>
-          {canResume && resumeItem ? (
-            <>
-              <Text numberOfLines={2} style={styles.heroTitle}>
-                继续：{resumeItem.title}
-              </Text>
-              <Text style={styles.heroSub}>
-                {resumeItem.channelTitle} · 上次看到{" "}
-                {resumeSaved ? formatPosition(resumeSaved.position) : "开头"}
-              </Text>
-            </>
-          ) : (
-            <>
-              <Text style={styles.heroTitle}>
-                看一条{activeLangMeta.shortLabel}视频，或读一篇短文
-              </Text>
-              <Text style={styles.heroSub}>
-                {HERO_SUB_BY_LANG[activeLang]}
-              </Text>
-            </>
-          )}
+          <Text numberOfLines={2} style={styles.heroSub}>
+            {primaryAction.subtitle}
+          </Text>
 
           <View style={styles.heroActions}>
             <Pressable
-              onPress={() => {
-                if (canResume && resumeItem) {
-                  router.push({
-                    pathname: "/watch/[videoId]",
-                    params: {
-                      videoId: resumeItem.videoId,
-                      title: resumeItem.title,
-                      channelTitle: resumeItem.channelTitle,
-                      thumbnail: resumeItem.thumbnail ?? "",
-                      lang: resumeItem.language ?? activeLang
-                    }
-                  } as never);
-                } else {
-                  router.push("/watch" as never);
-                }
-              }}
+              onPress={handlePrimaryPress}
               style={({ pressed }) => [styles.heroPrimaryBtn, pressed && styles.pressed]}
             >
-              <AppIcon color="#FFFFFF" name="play" size={14} />
-              <Text style={styles.heroPrimaryText}>
-                {canResume ? "继续观看" : "去看视频"}
-              </Text>
+              <AppIcon
+                color="#080D1A"
+                name={primaryAction.kind === "lectura" || primaryAction.kind === "starter-story" ? "book" : "play"}
+                size={14}
+              />
+              <Text style={styles.heroPrimaryText}>{primaryAction.ctaLabel}</Text>
             </Pressable>
 
-            <Pressable
-              onPress={() => router.push("/review" as never)}
-              style={({ pressed }) => [styles.heroGhostBtn, pressed && styles.pressed]}
-            >
-              {loading && due === null ? (
-                <ActivityIndicator color="#fff" size="small" />
-              ) : (
-                <Text style={styles.heroGhostText}>
-                  {due && due > 0 ? `待复习 ${due} 词` : "去复习 / 词库"}
-                </Text>
-              )}
-            </Pressable>
+            {showSecondaryQuickReview ? (
+              <Pressable
+                onPress={() => {
+                  if (safeQuick5 > 0) {
+                    router.push({
+                      pathname: "/review",
+                      params: { tab: "queue", start: "quick5" }
+                    } as never);
+                  } else {
+                    router.push("/review" as never);
+                  }
+                }}
+                style={({ pressed }) => [styles.heroGhostBtn, pressed && styles.pressed]}
+              >
+                {loading && quick5Count === null && due === null ? (
+                  <ActivityIndicator color="#fff" size="small" />
+                ) : (
+                  <Text style={styles.heroGhostText}>
+                    {safeQuick5 > 0 ? `复习 ${safeQuick5} 张` : "查看复习"}
+                  </Text>
+                )}
+              </Pressable>
+            ) : null}
           </View>
         </View>
+
+        {/* P8 ·「昨天的词，今天换一句听」真实素材试点（无匹配时不占位） */}
+        {user?.id && activeLang === "es" && recentWords.length > 0 ? (
+          <YesterdayWordCard
+            language={activeLang}
+            recentWords={recentWords}
+            userId={user.id}
+          />
+        ) : null}
 
         {/* 最近观看 */}
         {(history.length > 0 || allHistory.length > 0) ? (
@@ -791,9 +927,9 @@ const styles = StyleSheet.create({
     elevation: 5
   },
   heroPrimaryText: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#FFFFFF"
+    fontSize: 13.5,
+    fontWeight: "800",
+    color: "#080D1A"
   },
   heroGhostBtn: {
     backgroundColor: "rgba(255,255,255,0.09)",
