@@ -249,7 +249,7 @@ export default function HomeScreen() {
     const targetUserId = userIdRef.current;
     if (isRefresh) setRefreshing(true);
 
-    await loadWatchProgress();
+    await loadWatchProgress(targetUserId);
 
     const [queueRes, statsRes, historyRes, allHistoryRes, lecturaRes] = await Promise.allSettled([
       fetchReviewQueue(20, targetLang, targetLang === "es" ? "recent" : "all"),
@@ -283,7 +283,8 @@ export default function HomeScreen() {
             item.position,
             item.duration ?? 0,
             item.language ?? targetLang,
-            targetUserId ?? undefined
+            targetUserId ?? undefined,
+            item.viewedAt
           );
         }
       });
@@ -297,7 +298,7 @@ export default function HomeScreen() {
       setLecturaContinue(lecturaRes.value.continueReading ?? null);
     }
 
-    setProgress(getAllWatchProgress());
+    setProgress(getAllWatchProgress(targetUserId));
     setLoading(false);
     setRefreshing(false);
   }, []);
@@ -583,13 +584,13 @@ export default function HomeScreen() {
           />
         ) : null}
 
-        {/* 最近观看 */}
-        {(history.length > 0 || allHistory.length > 0) ? (
+        {/* 最近观看：若唯一视频已在主卡展示且无其他历史，则收起重复空区，仅保留查看历史入口（A1） */}
+        {(displayedHistory.length > 0 || (history.length === 0 && allHistory.length > 0)) ? (
           <View style={styles.section}>
             <View style={styles.sectionHead}>
               <View style={styles.historyHeadLeft}>
                 <Text style={styles.sectionTitle}>接着看</Text>
-                {allHistory.length > 0 ? (
+                {allHistory.length > history.length || historyScope === "all" ? (
                   <Pressable
                     onPress={() =>
                       setHistoryScope((prev) => (prev === "active" ? "all" : "active"))

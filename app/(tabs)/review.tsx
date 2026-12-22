@@ -62,6 +62,46 @@ const TALK_CHAR_BY_LANG: Record<LearningLanguage, string> = {
   de: "carlos"
 };
 
+function parseEncounterJump(enc?: {
+  sourceType?: string;
+  sourceUrl?: string;
+  timestampSec?: number;
+}): { kind: "video"; videoId: string; t: number } | { kind: "lectura"; slug: string; p: number | null } | null {
+  if (!enc?.sourceUrl) return null;
+  const raw = enc.sourceUrl.trim();
+  if (enc.sourceType === "video" || raw.startsWith("youtube://") || raw.includes("youtube.com") || raw.includes("youtu.be")) {
+    let vid = "";
+    if (raw.startsWith("youtube://")) {
+      vid = raw.slice("youtube://".length).split(/[/?#]/)[0] ?? "";
+    } else {
+      const m = raw.match(/(?:[?&]v=|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+      vid = m?.[1] ?? "";
+    }
+    if (!vid) return null;
+    const t = typeof enc.timestampSec === "number" && Number.isFinite(enc.timestampSec) && enc.timestampSec > 0
+      ? Math.floor(enc.timestampSec)
+      : 0;
+    return { kind: "video", videoId: vid, t };
+  }
+  if (enc.sourceType === "lectura" || raw.startsWith("lectura://") || raw.includes("/lectura/")) {
+    const clean = raw.replace(/^lectura:\/\//, "").replace(/^.*\/lectura\//, "");
+    const [slugPart, hashPart] = clean.split("#");
+    const slug = (slugPart ?? "").split("?")[0]?.trim() ?? "";
+    if (!slug) return null;
+    const pm = (hashPart ?? "").match(/^p(\d+)$/i);
+    const p = pm ? Number.parseInt(pm[1], 10) : null;
+    return { kind: "lectura", slug, p: p !== null && Number.isFinite(p) ? p : null };
+  }
+  return null;
+}
+
+function formatSecLabel(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, "0")}`;
+}
+
 function speakEs(text: string) {
   const lang = getPreferences().learningLang;
   const opt = LEARNING_LANGUAGE_OPTIONS.find((o) => o.value === lang);
@@ -912,7 +952,53 @@ export default function ReviewScreen() {
                     ) : null}
                     {encounters[0]?.originalSentence ? (
                       <View style={styles.encounterBox}>
-                        <Text style={styles.encounterLabel}>收藏原句</Text>
+                        <View style={styles.encounterHead}>
+                          <Text style={styles.encounterLabel}>收藏原句</Text>
+                          {(() => {
+                            const jump = parseEncounterJump(encounters[0]);
+                            if (!jump) return null;
+                            if (jump.kind === "video") {
+                              return (
+                                <Pressable
+                                  hitSlop={8}
+                                  onPress={() =>
+                                    router.push({
+                                      pathname: "/watch/[videoId]",
+                                      params: {
+                                        videoId: jump.videoId,
+                                        lang: prefs.learningLang,
+                                        ...(jump.t > 0 ? { t: String(jump.t) } : {})
+                                      }
+                                    } as never)
+                                  }
+                                >
+                                  <Text style={styles.encounterJumpLink}>
+                                    {jump.t > 0 ? `听原句 ${formatSecLabel(jump.t)} ›` : "打开视频 ›"}
+                                  </Text>
+                                </Pressable>
+                              );
+                            }
+                            return (
+                              <Pressable
+                                hitSlop={8}
+                                onPress={() =>
+                                  router.push({
+                                    pathname: "/lectura/[slug]",
+                                    params: {
+                                      slug: jump.slug,
+                                      lang: prefs.learningLang,
+                                      ...(jump.p !== null ? { p: String(jump.p) } : {})
+                                    }
+                                  } as never)
+                                }
+                              >
+                                <Text style={styles.encounterJumpLink}>
+                                  {jump.p !== null ? `回到第 ${jump.p + 1} 段 ›` : "打开原文 ›"}
+                                </Text>
+                              </Pressable>
+                            );
+                          })()}
+                        </View>
                         <Text style={styles.encounterText}>{encounters[0].originalSentence}</Text>
                       </View>
                     ) : null}
@@ -1541,10 +1627,21 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     gap: 4
   },
+  encounterHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8
+  },
   encounterLabel: {
     fontSize: 11,
     fontWeight: "700",
     color: colors.brand600
+  },
+  encounterJumpLink: {
+    fontSize: 11.5,
+    fontWeight: "700",
+    color: colors.brand700
   },
   encounterText: {
     fontSize: 14,

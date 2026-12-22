@@ -13,6 +13,7 @@ import { UpdateDialog } from "@/components/UpdateDialog";
 import { BackgroundMediaProvider } from "@/context/BackgroundMediaContext";
 import { loadPreferences } from "@/lib/preferences";
 import { preloadVoices } from "@/lib/speech";
+import { setWatchProgressUser } from "@/lib/watchProgress";
 import { colors } from "@/theme";
 
 export { ErrorBoundary } from "expo-router";
@@ -35,9 +36,14 @@ export default function RootLayout() {
 }
 
 function RootNavigator() {
-  const { status } = useAuth();
+  const { status, user } = useAuth();
   const segments = useSegments();
   const router = useRouter();
+
+  // 账号切换/登出时立即隔离本地视频进度命名空间，杜绝跨账号串进度（A1）
+  useEffect(() => {
+    setWatchProgressUser(status === "signedIn" ? (user?.id ?? null) : null);
+  }, [status, user?.id]);
 
   const [update, setUpdate] = useState<{ current: string; info: AppVersionInfo } | null>(
     null

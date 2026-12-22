@@ -20,6 +20,8 @@ import {
 } from "expo-audio";
 import type { YoutubeIframeRef } from "react-native-youtube-iframe";
 
+// Timestamp: 2026-12-22 09:11
+import { useAuth } from "@/auth/AuthProvider";
 import { buildAuthedAudioSource } from "@/api/client";
 import { getProxiedCoverUrl } from "@/api/podcasts";
 import { pushServerProgress } from "@/api/watchProgress";
@@ -28,6 +30,7 @@ import {
   loadPreferences,
   subscribePreferences,
   updatePreferences,
+  type LearningLanguage,
   type VideoUaMode
 } from "@/lib/preferences";
 import {
@@ -56,6 +59,9 @@ export interface ActiveVideoTrack {
   title: string;
   channelTitle?: string;
   thumbnail?: string;
+  language?: LearningLanguage;
+  /** 从复习原句预览跳转时为 true，不覆盖正常观看断点 */
+  skipProgressPersist?: boolean;
 }
 
 export interface WatchOverlayCallbacks {
@@ -165,6 +171,9 @@ function formatBriefClock(sec: number): string {
 const BackgroundMediaContext = createContext<BackgroundMediaContextValue | null>(null);
 
 export function BackgroundMediaProvider({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  const currentUserIdRef = useRef<string | null>(user?.id ?? null);
+  currentUserIdRef.current = user?.id ?? null;
   // ==================== PODCAST ====================
   const [activePodcast, setActivePodcast] = useState<ActivePodcastTrack | null>(null);
   const [podcastRate, setPodcastRate] = useState(1.0);
@@ -1028,12 +1037,19 @@ export function BackgroundMediaProvider({ children }: { children: ReactNode }) {
             bufferingStartedAtRef.current = null;
           }
           setVideoCurrentTime((prev) => (Math.abs(t - prev) >= 0.18 ? t : prev));
-          const vid = activeVideoRef.current?.videoId;
-          if (vid) {
+          const activeTrack = activeVideoRef.current;
+          const vid = activeTrack?.videoId;
+          if (vid && !activeTrack?.skipProgressPersist) {
             const now = Date.now();
             if (now - lastSavedVideoRef.current > 5000) {
               lastSavedVideoRef.current = now;
-              void saveWatchProgress(vid, t, videoDurationRef.current);
+              void saveWatchProgress(
+                vid,
+                t,
+                videoDurationRef.current,
+                activeTrack.language,
+                currentUserIdRef.current
+              );
             }
             if (now - lastPushedVideoRef.current > 15000) {
               lastPushedVideoRef.current = now;

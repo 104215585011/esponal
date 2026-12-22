@@ -313,11 +313,13 @@ export function LookupSheet({
     <Modal
       animationType="slide"
       onRequestClose={onClose}
+      statusBarTranslucent
       transparent
       visible={Boolean(word)}
     >
-      <Pressable onPress={onClose} style={styles.backdrop} />
-      <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) }]}>
+      <View style={styles.modalOverlay}>
+        <Pressable onPress={onClose} style={styles.backdrop} />
+        <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) }]}>
         <View style={styles.handle} />
 
         <View style={styles.langPillRow}>
@@ -527,6 +529,7 @@ export function LookupSheet({
             {savedHint ? <Text style={styles.savedHint}>{savedHint}</Text> : null}
           </ScrollView>
         ) : null}
+        </View>
       </View>
     </Modal>
   );
@@ -595,14 +598,23 @@ function VerbConjugationSection({
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
+  modalOverlay: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.35)"
+    backgroundColor: "rgba(0,0,0,0.56)",
+    justifyContent: "flex-end"
+  },
+  backdrop: {
+    flex: 1
   },
   sheet: {
     backgroundColor: colors.bg,
     borderTopLeftRadius: radius.xl,
     borderTopRightRadius: radius.xl,
+    borderTopWidth: 1,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: colors.border,
+    overflow: "hidden",
     paddingHorizontal: spacing.xl,
     paddingTop: spacing.sm,
     maxHeight: "72%"

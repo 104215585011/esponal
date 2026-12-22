@@ -9,6 +9,8 @@ export type AndroidReencounterPair = {
   language: "es";
   word: string;
   sourceStorySlug: string;
+  sourceParagraphIndex: number;
+  targetParagraphIndex: number;
   targetParagraphLabel: string;
   targetSentence: string;
   targetTranslationZh: string;
@@ -22,6 +24,8 @@ export const CURATED_REENCOUNTER_PAIRS: AndroidReencounterPair[] = [
     language: "es",
     word: "despacio",
     sourceStorySlug: "la-tortuga-y-la-liebre",
+    sourceParagraphIndex: 0,
+    targetParagraphIndex: 3,
     targetParagraphLabel: "听第 4 段",
     targetSentence: "La tortuga siguió caminando despacio, paso a paso. No paró nunca.",
     targetTranslationZh: "乌龟继续慢慢地走，一步接着一步，一刻也没有停下。",
@@ -57,6 +61,37 @@ function containsStandaloneWord(sentence: string, word: string): boolean {
   return new RegExp(`(^|[^\\p{L}])${escaped}([^\\p{L}]|$)`, "iu").test(sentence);
 }
 
+function extractParagraphIndex(sourceUrl: string): number | null {
+  const m = sourceUrl.match(/(?:#p|[?&]p=)(\d+)/i);
+  if (!m) return null;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function normalizeForMatch(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+function isVerifiedSourceParagraph(
+  pair: AndroidReencounterPair,
+  sourceUrl: string,
+  originalSentence: string
+): boolean {
+  const explicitIdx = extractParagraphIndex(sourceUrl);
+  if (explicitIdx !== null) {
+    return explicitIdx !== pair.targetParagraphIndex && explicitIdx === pair.sourceParagraphIndex;
+  }
+  const norm = normalizeForMatch(originalSentence);
+  if (!norm) return false;
+  if (norm.includes("siguio caminando") || norm.includes("paso a paso") || norm.includes("no paro nunca")) {
+    return false;
+  }
+  return norm.includes("caminaba muy despacio") || norm.includes("burlarse de la tortuga");
+}
+
 export function findAndroidYesterdayReencounter(input: {
   enabled?: boolean;
   language: string;
@@ -73,15 +108,17 @@ export function findAndroidYesterdayReencounter(input: {
     const targetLemma = pair.word.toLowerCase();
     for (const word of input.recentWords) {
       if (word.language && word.language !== pair.language) continue;
-      const lemmaMatches = word.lemma.trim().toLowerCase() === targetLemma;
+      // 严格校验用户实际收藏的就是目标词本身（B2）
+      if (word.lemma.trim().toLowerCase() !== targetLemma) continue;
 
       for (const enc of word.encounters ?? []) {
         if (enc.sourceType !== "lectura") continue;
-        if (!(enc.sourceUrl ?? "").toLowerCase().includes(pair.sourceStorySlug)) continue;
+        const src = (enc.sourceUrl ?? "").trim();
+        if (!src.toLowerCase().includes(pair.sourceStorySlug)) continue;
         if (!isLocalYesterday(enc.createdAt, now)) continue;
         const sentence = (enc.originalSentence ?? "").trim();
-        if (!lemmaMatches && !containsStandaloneWord(sentence, pair.word)) continue;
         if (sentence && !containsStandaloneWord(sentence, pair.word)) continue;
+        if (!isVerifiedSourceParagraph(pair, src, sentence)) continue;
         return {
           pair,
           yesterdaySentence: sentence || pair.fallbackYesterdaySentence,

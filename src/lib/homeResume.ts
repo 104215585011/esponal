@@ -150,20 +150,23 @@ export function selectAndroidHomePrimaryAction(input: {
     const serverPos = typeof item.position === "number" && Number.isFinite(item.position) ? item.position : 0;
     const serverDur = typeof item.duration === "number" && Number.isFinite(item.duration) ? item.duration : 0;
     const local = localProgress[item.videoId];
-    const localAttributed =
+    // 严格校验归属：存在已登录 userId 时，仅接受显式归属该账号的本地进度（A1）
+    const localAttributed = Boolean(
       local &&
-      (!local.language || local.language === activeLang) &&
-      (!userId || !local.userId || local.userId === userId);
+        (!local.language || local.language === activeLang) &&
+        (userId ? local.userId === userId : !local.userId)
+    );
 
+    const useLocalHigher = Boolean(localAttributed && local && local.position > serverPos);
     const bestProgress: WatchProgress | undefined =
       serverPos > 0
         ? {
             videoId: item.videoId,
-            position:
-              localAttributed && local && local.position > serverPos ? local.position : serverPos,
+            position: useLocalHigher && local ? local.position : serverPos,
             duration:
               serverDur > 0 ? serverDur : localAttributed && local ? local.duration : 0,
             language: activeLang,
+            userId: userId ?? undefined,
             updatedAt: item.viewedAt
           }
         : localAttributed
@@ -172,10 +175,10 @@ export function selectAndroidHomePrimaryAction(input: {
 
     if (!shouldResume(bestProgress) || !bestProgress) continue;
 
-    const timeMs = Math.max(
-      parseTimestampMs(item.viewedAt),
-      localAttributed && local ? parseTimestampMs(local.updatedAt) : 0
-    );
+    // 仅当本地进度确实比服务端更新（且真实落盘）时才参与时间比较，避免首次同步旧记录伪造新时间
+    const serverMs = parseTimestampMs(item.viewedAt);
+    const localMs = useLocalHigher && local ? parseTimestampMs(local.updatedAt) : 0;
+    const timeMs = Math.max(serverMs, localMs);
 
     if (!videoCandidate || timeMs > videoCandidate.timeMs) {
       videoCandidate = {

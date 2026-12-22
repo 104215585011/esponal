@@ -33,6 +33,7 @@ import {
 import { findActiveCueIndex } from "@/lib/subtitleTiming";
 import { AppIcon } from "@/components/AppIcon";
 import { LuminousDotField, MiniWaveDots, PulsePlayButton } from "@/components/LuminousEffects";
+import { useAuth } from "@/auth/AuthProvider";
 import { LookupSheet } from "@/components/LookupSheet";
 import { TranscriptRow } from "@/components/TranscriptRow";
 import { VideoDiagnosticsModal } from "@/components/VideoDiagnosticsModal";
@@ -77,9 +78,11 @@ export default function WatchPlayerScreen() {
     const n = Number(t);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
   }, [t]);
+  const { user } = useAuth();
+  const currentUserId = user?.id ?? null;
   const explicitParamLang = normalizeSupportedLang(typeof lang === "string" ? lang : undefined);
   const [materialLang, setMaterialLang] = useState<LearningLanguage>(() => {
-    const cachedLang = videoId ? getWatchProgress(String(videoId))?.language : undefined;
+    const cachedLang = videoId ? getWatchProgress(String(videoId), currentUserId)?.language : undefined;
     return explicitParamLang ?? cachedLang ?? getPreferences().learningLang;
   });
   const router = useRouter();
@@ -156,10 +159,12 @@ export default function WatchPlayerScreen() {
       videoId: String(videoId),
       title: title ? String(title) : materialLang === "de" ? "德语视频" : "西语视频",
       channelTitle: channelTitle ? String(channelTitle) : undefined,
-      thumbnail: thumbnail ? String(thumbnail) : undefined
+      thumbnail: thumbnail ? String(thumbnail) : undefined,
+      language: materialLang,
+      skipProgressPersist: explicitStartSec !== null
     });
     void updatePreferences({ videoRate: getPreferences().videoRate ?? 1 });
-  }, [videoId, title, channelTitle, thumbnail, materialLang, openVideo]);
+  }, [videoId, title, channelTitle, thumbnail, materialLang, explicitStartSec, openVideo]);
 
   useEffect(() => {
     return () => {
@@ -237,10 +242,10 @@ export default function WatchPlayerScreen() {
     setResumeNotice(null);
 
     void (async () => {
-      await loadWatchProgress();
+      await loadWatchProgress(currentUserId);
       if (cancelled) return;
 
-      const local = getWatchProgress(String(videoId));
+      const local = getWatchProgress(String(videoId), currentUserId);
       if (!explicitParamLang && local?.language) {
         setMaterialLang(local.language);
       }
@@ -250,8 +255,17 @@ export default function WatchPlayerScreen() {
       if (cancelled) return;
 
       const remote = server[String(videoId)];
-      if (remote && adoptServerProgress(String(videoId), remote.position, remote.duration)) {
-        const merged = getWatchProgress(String(videoId));
+      if (
+        remote &&
+        adoptServerProgress(
+          String(videoId),
+          remote.position,
+          remote.duration,
+          materialLang,
+          currentUserId
+        )
+      ) {
+        const merged = getWatchProgress(String(videoId), currentUserId);
         // 已经跳过的不要改位置,否则用户正在看会被拽走
         if (!resumedRef.current && merged && shouldResume(merged)) setResumeAt(merged.position);
       }
@@ -260,7 +274,7 @@ export default function WatchPlayerScreen() {
     return () => {
       cancelled = true;
     };
-  }, [videoId, activeVideo?.videoId]);
+  }, [videoId, activeVideo?.videoId, currentUserId, explicitStartSec, explicitParamLang, materialLang]);
 
   /** 时长一到就跳到上次位置。只跳一次，resumedRef 挡住后续重复 seek */
   const applyResume = useCallback(async () => {
@@ -273,7 +287,7 @@ export default function WatchPlayerScreen() {
       if (resumeAt >= d * 0.92) {
         // 换设备/换版本后时长变了，原本的位置其实已经到片尾
         resumedRef.current = true;
-        void clearWatchProgress(String(videoId));
+        void clearWatchProgress(String(videoId), currentUserId);
         return;
       }
 
@@ -312,19 +326,26 @@ export default function WatchPlayerScreen() {
     setResumeNotice(null);
     setResumeAt(null);
     resumedRef.current = true;
-    void clearWatchProgress(String(videoId));
-  }, [videoId]);
+    void clearWatchProgress(String(videoId), currentUserId);
+  }, [videoId, currentUserId]);
 
-  // 离开页面时补存一次，避免最后 5 秒的进度丢掉，同时记住材料语种
+  // 离开页面时补存一次，避免最后 5 秒的进度丢掉（从复习原句预览进入时不覆盖主断点）
   useEffect(() => {
     videoIdRef.current = String(videoId ?? "");
     return () => {
+      if (explicitStartSec !== null) return;
       const t = currentTimeRef.current;
       if (t <= 1) return;
-      void saveWatchProgress(videoIdRef.current, t, durationRef.current, materialLang);
+      void saveWatchProgress(
+        videoIdRef.current,
+        t,
+        durationRef.current,
+        materialLang,
+        currentUserId
+      );
       void pushServerProgress(videoIdRef.current, t, durationRef.current);
     };
-  }, [videoId, materialLang]);
+  }, [videoId, materialLang, currentUserId, explicitStartSec]);
 
   // 当全局播放器探测到视频时长后，自动触发一次续播定位
   useEffect(() => {
@@ -398,12 +419,15 @@ export default function WatchPlayerScreen() {
   // 进入播放页静默上报观看历史(首页「最近观看」从这里来);缺频道信息就不报
   useEffect(() => {
     if (!videoId || !title || !channelTitle) return;
-    void saveWatchProgress(
-      String(videoId),
-      currentTimeRef.current,
-      durationRef.current,
-      materialLang
-    );
+    if (explicitStartSec === null) {
+      void saveWatchProgress(
+        String(videoId),
+        currentTimeRef.current,
+        durationRef.current,
+        materialLang,
+        currentUserId
+      );
+    }
     void reportWatchHistory({
       videoId: String(videoId),
       title: String(title),

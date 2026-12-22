@@ -42,9 +42,35 @@ export function YesterdayWordCard({ userId, language, recentWords }: Props) {
   const [heardEval, setHeardEval] = useState(false);
   const [audioFailed, setAudioFailed] = useState(false);
   const shownLoggedRef = useRef(false);
+  const playRequestedRef = useRef(false);
+  const playConfirmedLoggedRef = useRef(false);
+  const playTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const player = useAudioPlayer(match ? { uri: match.pair.audioUrl } : null);
   const status = useAudioPlayerStatus(player);
+
+  // B2：仅在播放器真正进入 playing 后才确认已播放并展示「听出来了」自评，离线/失败不误记播放
+  useEffect(() => {
+    if (!match) return;
+    if (status.playing && playRequestedRef.current) {
+      if (playTimeoutRef.current) {
+        clearTimeout(playTimeoutRef.current);
+        playTimeoutRef.current = null;
+      }
+      setAudioFailed(false);
+      setHasPlayed(true);
+      if (!playConfirmedLoggedRef.current) {
+        playConfirmedLoggedRef.current = true;
+        void recordReencounterObservation(match.todayDateKey, "played");
+      }
+    }
+  }, [status.playing, match]);
+
+  useEffect(() => {
+    return () => {
+      if (playTimeoutRef.current) clearTimeout(playTimeoutRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!match || !doneKey) {
@@ -77,11 +103,19 @@ export function YesterdayWordCard({ userId, language, recentWords }: Props) {
         return;
       }
       setAudioFailed(false);
+      playRequestedRef.current = true;
       player.seekTo(0);
       player.play();
-      setHasPlayed(true);
-      void recordReencounterObservation(match.todayDateKey, "played");
+      if (playTimeoutRef.current) clearTimeout(playTimeoutRef.current);
+      // 若 6 秒仍未确认播放（如离线或音频流失效），给出文字降级提示且不记播放
+      playTimeoutRef.current = setTimeout(() => {
+        if (!player.playing) {
+          playRequestedRef.current = false;
+          setAudioFailed(true);
+        }
+      }, 6000);
     } catch {
+      playRequestedRef.current = false;
       setAudioFailed(true);
     }
   };
