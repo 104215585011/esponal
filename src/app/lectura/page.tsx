@@ -5,6 +5,7 @@ import { FileText } from "lucide-react";
 import { getServerSession } from "next-auth";
 import { SiteHeader } from "@/app/components/web/SiteHeader";
 import { getAuthOptions } from "@/lib/auth";
+import { resolveRequestLanguage } from "@/lib/languages";
 import { getLecturaFeedForUser } from "@/lib/lectura/catalog";
 import { prisma } from "@/lib/prisma";
 import { lecturaStories, type LecturaLevel } from "@/../content/lectura";
@@ -21,21 +22,33 @@ export default async function LecturaIndexPage() {
       ? session.user.id
       : null;
 
+  const activeLanguage = userId
+    ? await resolveRequestLanguage(null, undefined, userId).catch(() => "es" as const)
+    : ("es" as const);
+
   const [reads, feed] = await Promise.all([
     userId
       ? prisma.lecturaRead.findMany({
-          where: { userId, completed: true },
+          where: { userId, completed: true, language: activeLanguage },
           select: { slug: true }
         })
       : Promise.resolve([]),
-    getLecturaFeedForUser({ language: "es", userId })
+    getLecturaFeedForUser({ language: activeLanguage, userId })
   ]);
 
   const readSlugs = new Set(reads.map((read) => read.slug));
   const sortedCurated = [...lecturaStories]
-    .filter((story) => !story.language || story.language === "es")
+    .filter((story) => (story.language ?? "es") === activeLanguage)
     .sort((a, b) => levelOrder[a.level] - levelOrder[b.level]);
   const totalCount = feed.items.length || sortedCurated.length;
+
+  const langTitles: Record<string, string> = {
+    es: "Lectura · 西语阅读",
+    de: "Lektüre · 德语阅读",
+    en: "Reading · 英语阅读",
+    fr: "Lecture · 法语阅读",
+    ja: "読解 · 日语阅读"
+  };
 
   return (
     <main className="min-h-screen bg-app">
@@ -45,7 +58,7 @@ export default async function LecturaIndexPage() {
           <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
             <div>
               <h1 className="text-[30px] font-semibold leading-tight tracking-tight text-gray-900 dark:text-zinc-100 md:text-[32px]">
-                Lectura · 西语阅读
+                {langTitles[activeLanguage] ?? "Lectura · 西语阅读"}
               </h1>
               <p className="mt-1.5 max-w-2xl text-sm leading-6 text-gray-500 dark:text-zinc-400">
                 精选生活叙事博客、分级短文与精选新闻。点任意词查义收藏，支持继续阅读与读后推荐。

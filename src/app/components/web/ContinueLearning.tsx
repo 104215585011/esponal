@@ -35,9 +35,9 @@ export function ContinueLearning({
     const showQuick5Side = primaryAction.kind !== "quick5" && safeQuick5 > 0;
 
     return (
-      <section className="mb-8 rounded-hero border border-zinc-200/70 bg-white px-5 py-5 shadow-card sm:px-7 sm:py-6 dark:border-zinc-800/70 dark:bg-zinc-900">
+      <section className="mb-8 rounded-hero border border-zinc-200/80 bg-white px-5 py-5 shadow-card sm:px-7 sm:py-6 dark:border-zinc-800 dark:bg-zinc-900">
         <div className={showQuick5Side ? "grid gap-4 lg:grid-cols-[1.55fr_1fr]" : ""}>
-          <div className="flex flex-col justify-between rounded-card border border-brand-200/60 bg-brand-50/40 p-5 dark:border-brand-800/40 dark:bg-brand-950/25">
+          <div className="flex flex-col justify-between rounded-card border border-brand-200/70 bg-brand-50/50 p-5 dark:border-brand-800/60 dark:bg-brand-900/30">
             <div>
               <p className="text-xs font-semibold tracking-wide text-brand-700 dark:text-brand-300">
                 {primaryAction.eyebrow}
@@ -69,21 +69,21 @@ export function ContinueLearning({
           </div>
 
           {showQuick5Side ? (
-            <div className="flex flex-col justify-between rounded-card border border-zinc-200/70 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/80">
+            <div className="flex flex-col justify-between rounded-card border border-zinc-200/80 bg-zinc-50/70 p-5 dark:border-zinc-800 dark:bg-zinc-950/60">
               <div>
-                <p className="text-xs font-semibold tracking-wide text-zinc-500 dark:text-zinc-400">
+                <p className="text-xs font-semibold tracking-wide text-zinc-600 dark:text-zinc-400">
                   今日短复习
                 </p>
                 <h3 className="mt-1.5 font-display text-base font-bold text-zinc-900 dark:text-zinc-50">
                   待巩固 {safeQuick5} 张词卡
                 </h3>
-                <p className="mt-1.5 text-sm text-zinc-600 dark:text-zinc-400">
+                <p className="mt-1.5 text-sm text-zinc-600 dark:text-zinc-300">
                   点一次直接进入 5 分钟快练，回看收藏原句。
                 </p>
               </div>
               <div className="mt-4">
                 <Link
-                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-surface border border-brand-700/30 bg-brand-50 px-5 text-sm font-semibold text-brand-800 transition hover:bg-brand-100 dark:border-brand-400/30 dark:bg-brand-950/50 dark:text-brand-200 dark:hover:bg-brand-900/50"
+                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-surface border border-brand-700/30 bg-brand-50 px-5 text-sm font-semibold text-brand-800 transition hover:bg-brand-100 dark:border-brand-400/40 dark:bg-brand-900/45 dark:text-brand-200 dark:hover:bg-brand-800/50"
                   href="/vocab/review?start=quick5"
                 >
                   复习 {safeQuick5} 张

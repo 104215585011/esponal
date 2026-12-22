@@ -80,9 +80,46 @@ function containsStandaloneWord(sentence: string, targetWord: string): boolean {
   return re.test(sentence);
 }
 
+function extractParagraphIndex(sourceUrl: string): number | null {
+  const m = sourceUrl.match(/(?:#p|[?&]p=)(\d+)/i);
+  if (!m) return null;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function normalizeForMatch(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+function isVerifiedSourceParagraph(
+  pair: ReencounterPair,
+  sourceUrl: string,
+  originalSentence: string
+): boolean {
+  const explicitIdx = extractParagraphIndex(sourceUrl);
+  if (explicitIdx !== null) {
+    // 明确带段号时：绝不能是目标段（p3），且必须匹配来源段（p0）
+    return explicitIdx !== pair.targetParagraphIndex && explicitIdx === pair.sourceParagraphIndex;
+  }
+
+  // 旧记录无段号时：必须能凭原句唯一确认来自第 1 段，且不能来自第 4 段
+  const norm = normalizeForMatch(originalSentence);
+  if (!norm) return false;
+  if (norm.includes("siguio caminando") || norm.includes("paso a paso") || norm.includes("no paro nunca")) {
+    return false;
+  }
+  return norm.includes("caminaba muy despacio") || norm.includes("burlarse de la tortuga");
+}
+
 /**
- * 纯函数：从最近词库遭遇记录中查找是否命中「昨天收藏的真实语料配对」。
- * 仅在 REENCOUNTER_PILOT_ENABLED 为 true 且来源/语种/日期/独立词全部核验通过时返回匹配。
+ * 纯函数：从最近词库遭遇记录中查找是否命中「昨天收藏的真实语料配对」（B2 严格校验）。
+ * 必须同时满足：
+ * 1. 保存词条本身（word.lemma）严格等于目标词（如 despacio，排除同段保存的 liebre / tortuga）；
+ * 2. 来源为 lectura + 对应故事 + 设备本地自然日昨天；
+ * 3. 来源段确认为第 1 段且不同于目标第 4 段。
  */
 export function findYesterdayReencounterMatch(input: {
   enabled?: boolean;
@@ -106,17 +143,18 @@ export function findYesterdayReencounterMatch(input: {
 
     for (const word of input.recentWords) {
       if (word.language && word.language !== pair.language) continue;
-      const lemmaMatches = word.lemma.trim().toLowerCase() === targetLemma;
+      // 严格校验用户实际收藏的就是目标词条本身，绝不因同段其他词误触发
+      if (word.lemma.trim().toLowerCase() !== targetLemma) continue;
 
       for (const enc of word.encounters ?? []) {
         if (enc.sourceType !== "lectura") continue;
-        const src = (enc.sourceUrl ?? "").toLowerCase();
-        if (!src.includes(pair.sourceStorySlug)) continue;
+        const src = (enc.sourceUrl ?? "").trim();
+        if (!src.toLowerCase().includes(pair.sourceStorySlug)) continue;
         if (!isLocalYesterday(enc.createdAt, now)) continue;
 
         const sentence = (enc.originalSentence ?? "").trim();
-        if (!lemmaMatches && !containsStandaloneWord(sentence, pair.word)) continue;
         if (sentence && !containsStandaloneWord(sentence, pair.word)) continue;
+        if (!isVerifiedSourceParagraph(pair, src, sentence)) continue;
 
         return {
           pair,

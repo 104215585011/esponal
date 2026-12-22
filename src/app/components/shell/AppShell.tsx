@@ -79,7 +79,7 @@ export function AppShell() {
     <>
       {chromeVisible ? (
         <header
-          className="fixed inset-x-0 top-0 z-50 border-b border-zinc-200/70 bg-white/88 backdrop-blur-[16px] transition-opacity duration-[150ms] dark:border-zinc-800/70 dark:bg-zinc-950/85 md:hidden"
+          className="fixed inset-x-0 top-0 z-50 border-b border-zinc-200/70 bg-white/88 backdrop-blur-[16px] transition-opacity duration-[150ms] dark:border-zinc-800/80 dark:bg-zinc-950/88 md:hidden"
           data-testid="mobile-app-shell"
         >
           <div className="flex h-[52px] items-center gap-1 px-3">
@@ -160,7 +160,7 @@ export function AppShell() {
       {chromeVisible && isTab ? (
         <nav
           aria-label="主导航"
-          className="fixed inset-x-0 bottom-0 z-50 border-t border-zinc-200/70 bg-white/92 pb-[calc(8px+env(safe-area-inset-bottom))] pt-2 backdrop-blur-[18px] dark:border-zinc-800/70 dark:bg-zinc-950/92 md:hidden"
+          className="fixed inset-x-0 bottom-0 z-50 border-t border-zinc-200/70 bg-white/92 pb-[calc(8px+env(safe-area-inset-bottom))] pt-2 backdrop-blur-[18px] dark:border-zinc-800/80 dark:bg-zinc-950/92 md:hidden"
           data-testid="mobile-shell-tabbar"
         >
           <ul className="grid grid-cols-5">

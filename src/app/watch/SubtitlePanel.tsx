@@ -252,8 +252,12 @@ export function SubtitlePanel({
       }
 
       try {
+        const pageLang =
+          typeof window !== "undefined"
+            ? (new URLSearchParams(window.location.search).get("lang") || "es").trim().toLowerCase()
+            : "es";
         const response = await fetch(
-          `/api/subtitle?v=${encodeURIComponent(videoId)}&lang=es`,
+          `/api/subtitle?v=${encodeURIComponent(videoId)}&lang=${encodeURIComponent(pageLang)}`,
           { cache: "no-store" }
         );
 

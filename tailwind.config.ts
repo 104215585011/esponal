@@ -42,6 +42,10 @@ const config: Config = {
       },
       maxWidth: {
         "app-shell": "96rem"
+      },
+      opacity: {
+        88: "0.88",
+        92: "0.92"
       }
     }
   },

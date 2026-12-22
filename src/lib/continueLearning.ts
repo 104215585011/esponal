@@ -82,12 +82,13 @@ function toCourseEncounter(encounter: EncounterWithWord): ContinueCourseEncounte
   };
 }
 
-export async function getLastVideoEncounter(userId: string) {
+export async function getLastVideoEncounter(userId: string, language?: string) {
   const encounter = await prisma.wordEncounter.findFirst({
     where: {
       sourceType: "video",
       word: {
-        userId
+        userId,
+        ...(language ? { language } : {})
       }
     },
     orderBy: {
@@ -105,12 +106,13 @@ export async function getLastVideoEncounter(userId: string) {
   return encounter ? toVideoEncounter(encounter) : null;
 }
 
-export async function getLastCourseEncounter(userId: string) {
+export async function getLastCourseEncounter(userId: string, language?: string) {
   const encounter = await prisma.wordEncounter.findFirst({
     where: {
       sourceType: "course",
       word: {
-        userId
+        userId,
+        ...(language ? { language } : {})
       }
     },
     orderBy: {

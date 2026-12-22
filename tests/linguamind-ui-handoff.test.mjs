@@ -183,9 +183,70 @@ test("P8 findYesterdayReencounterMatch triggers only on local calendar yesterday
     }),
     null
   );
+
+  // B2: Saving "liebre" from paragraph 1 (whose sentence contains "despacio") MUST NOT trigger despacio
+  assert.equal(
+    findYesterdayReencounterMatch({
+      language: "es",
+      recentWords: [
+        {
+          lemma: "liebre",
+          language: "es",
+          encounters: [
+            {
+              sourceType: "lectura",
+              sourceUrl: "/lectura/la-tortuga-y-la-liebre#p0",
+              originalSentence:
+                "Le gustaba burlarse de la tortuga porque caminaba muy despacio.",
+              createdAt: yesterday.toISOString()
+            }
+          ]
+        }
+      ],
+      now
+    }),
+    null
+  );
+
+  // B2: Saving "despacio" from paragraph 4 (#p3) MUST NOT recommend paragraph 4 again
+  assert.equal(
+    findYesterdayReencounterMatch({
+      language: "es",
+      recentWords: [
+        {
+          lemma: "despacio",
+          language: "es",
+          encounters: [
+            {
+              sourceType: "lectura",
+              sourceUrl: "/lectura/la-tortuga-y-la-liebre#p3",
+              originalSentence:
+                "La tortuga siguió caminando despacio, paso a paso. No paró nunca.",
+              createdAt: yesterday.toISOString()
+            }
+          ]
+        }
+      ],
+      now
+    }),
+    null
+  );
+
+  // B2: Legacy record without #p anchor still matches if sentence uniquely confirms paragraph 1
+  const legacyHit = findYesterdayReencounterMatch({
+    language: "es",
+    recentWords: [
+      makeWord(yesterday, {
+        sourceUrl: "lectura://la-tortuga-y-la-liebre"
+      })
+    ],
+    now
+  });
+  assert.ok(legacyHit);
+  assert.equal(legacyHit.pair.word, "despacio");
 });
 
-test("P2/P3/P6/P7 Web contracts stay intact", async () => {
+test("P2/P3/P6/P7 & Review Fix (W1-W3, B1-B3) Web contracts stay intact", async () => {
   const routes = await readFile("src/app/components/shell/routes.ts", "utf8");
   assert.match(routes, /\/import\/local\/\[id\]/);
   assert.match(routes, /\/admin/);
@@ -193,8 +254,35 @@ test("P2/P3/P6/P7 Web contracts stay intact", async () => {
   const reviewClient = await readFile("src/app/vocab/review/ReviewClient.tsx", "utf8");
   assert.match(reviewClient, /startParam === "quick5"/);
   assert.match(reviewClient, /submittingRef/);
+  assert.match(reviewClient, /handedOffToSession/);
+  assert.match(reviewClient, /if \(!response\.ok\)/);
+  assert.match(reviewClient, /response\.status === 403/);
+  assert.match(reviewClient, /本轮暂无可练内容/);
+
+  const vocabLib = await readFile("src/lib/vocab.ts", "utf8");
+  assert.match(vocabLib, /const fetchWindow = Math\.max\(batchSize, 10\)/);
+
+  const hero = await readFile("src/app/components/web/HomeHero.tsx", "utf8");
+  assert.match(hero, /if \(isLoggedIn\)/);
+  assert.match(hero, /dark:bg-zinc-950/);
+
+  const appShell = await readFile("src/app/components/shell/AppShell.tsx", "utf8");
+  assert.match(appShell, /dark:bg-zinc-950\/88/);
+  assert.match(appShell, /dark:bg-zinc-950\/92/);
+
+  const tailwindCfg = await readFile("tailwind.config.ts", "utf8");
+  assert.match(tailwindCfg, /88:\s*"0\.88"/);
+  assert.match(tailwindCfg, /92:\s*"0\.92"/);
+
+  const transcript = await readFile("src/app/watch/TranscriptPanel.tsx", "utf8");
+  assert.match(transcript, /frozenStartSec/);
+
+  const watchClient = await readFile("src/app/watch/WatchClient.tsx", "utf8");
+  assert.match(watchClient, /\/api\/watch\/progress/);
 
   const wave = await readFile("src/app/components/AudioWaterWave.tsx", "utf8");
   assert.match(wave, /prefers-reduced-motion: reduce/);
   assert.match(wave, /visibilitychange/);
+  assert.match(wave, /addEventListener\?\.\("change"/);
+  assert.match(wave, /const COLS = 78/);
 });

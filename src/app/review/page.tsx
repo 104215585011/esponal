@@ -23,7 +23,7 @@ export default async function MobileReviewPage() {
         getSeparatedReviewQueues({
           userId,
           language: activeLanguage,
-          limit: 1,
+          limit: 20,
           mode: "all"
         }).catch(() => null),
         getVocabStats(userId, new Date(), activeLanguage).catch(() => null)

@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-21 15:21
+// Timestamp: 2026-12-22 09:24
 "use client";
 
 import { useEffect, useRef } from "react";
@@ -13,9 +13,9 @@ type AudioWaterWaveProps = {
   rippleOriginU?: number;
 };
 
-const COLS = 44;
+const COLS = 78;
 const ROWS = 6;
-const FRAME_INTERVAL_MS = 33; // ~30fps low-power target (05-motion.md)
+const FRAME_INTERVAL_MS = 33; // ~30fps low-power target (05-motion.md & B3 higher fluid density)
 
 function colorForColumn(u: number, mode: WaveMode, dark: boolean): string {
   if (!dark) {
@@ -74,9 +74,11 @@ export function AudioWaterWave({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const mql =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    let reducedMotion = Boolean(mql?.matches);
 
     let rafId: number | null = null;
     let lastTickMs = performance.now();
@@ -158,13 +160,9 @@ export function AudioWaterWave({
     // Always draw one frame immediately (idle or active)
     drawFrame(performance.now());
 
-    if (reducedMotion) {
-      return;
-    }
-
     let lastRender = performance.now();
     const loop = (now: number) => {
-      if (hidden) {
+      if (hidden || reducedMotion) {
         rafId = null;
         return;
       }
@@ -182,7 +180,7 @@ export function AudioWaterWave({
     };
 
     const startIfNeeded = () => {
-      if (hidden || rafId !== null) return;
+      if (hidden || reducedMotion || rafId !== null) return;
       lastTickMs = performance.now();
       rafId = window.requestAnimationFrame(loop);
     };
@@ -192,18 +190,35 @@ export function AudioWaterWave({
       if (hidden && rafId !== null) {
         window.cancelAnimationFrame(rafId);
         rafId = null;
+      } else if (!hidden && playingRef.current && !reducedMotion) {
+        startIfNeeded();
+      }
+    };
+
+    // B3：动态监听系统「减少动态效果」切换，播放途中开启也立即停帧并落静帧
+    const onMotionChange = (e: MediaQueryListEvent) => {
+      reducedMotion = e.matches;
+      if (reducedMotion) {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        energyRef.current = 0;
+        drawFrame(performance.now());
       } else if (!hidden && playingRef.current) {
         startIfNeeded();
       }
     };
 
     document.addEventListener("visibilitychange", onVisibilityChange);
-    if (playing || ripplesRef.current.length > 0 || energyRef.current > 0.02) {
+    mql?.addEventListener?.("change", onMotionChange);
+    if (!reducedMotion && (playing || ripplesRef.current.length > 0 || energyRef.current > 0.02)) {
       startIfNeeded();
     }
 
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      mql?.removeEventListener?.("change", onMotionChange);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
   }, [enabled, playing, mode, rippleTrigger]);

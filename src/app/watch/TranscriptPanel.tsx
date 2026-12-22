@@ -919,8 +919,12 @@ export function TranscriptPanel({
       }
 
       try {
+        const pageLang =
+          typeof window !== "undefined"
+            ? (new URLSearchParams(window.location.search).get("lang") || "es").trim().toLowerCase()
+            : "es";
         const response = await fetch(
-          `/api/subtitle?v=${encodeURIComponent(videoId)}&lang=es`,
+          `/api/subtitle?v=${encodeURIComponent(videoId)}&lang=${encodeURIComponent(pageLang)}`,
           { cache: "no-store" }
         );
 
@@ -1489,15 +1493,24 @@ export function TranscriptPanel({
         {activeLookup?.cueIndex === index ? (
           <div className="absolute left-5 top-full z-30 w-full max-w-[300px]" data-testid="dummy-active-lookup-card">
             <LookupCardStack
-              cards={activeLookup.cards.map((card) => ({
-                ...card,
-                onClose: () => closeStackCard(card.id),
-                onExampleWordClick: openNestedWord,
-                onRelatedPhraseClick: openNestedPhrase,
-                originalSentence: cue.text.trim(),
-                translatedSentence: translation,
-                currentTimeSec
-              }))}
+              cards={activeLookup.cards.map((card) => {
+                const frozenStartSec = Math.max(0, Math.floor(cue.start));
+                const frozenSentence = cue.text.trim();
+                return {
+                  ...card,
+                  onClose: () => closeStackCard(card.id),
+                  onExampleWordClick: openNestedWord,
+                  onRelatedPhraseClick: openNestedPhrase,
+                  originalSentence: frozenSentence,
+                  translatedSentence: translation,
+                  currentTimeSec: frozenStartSec,
+                  source: {
+                    type: "video" as const,
+                    timestampSec: frozenStartSec,
+                    sentence: frozenSentence
+                  }
+                };
+              })}
               onCloseCard={closeStackCard}
             />
           </div>
@@ -1953,15 +1966,26 @@ export function TranscriptPanel({
                   {activeLookupInSentence ? (
                     <div className="absolute left-5 top-full z-30 w-full max-w-[300px]" data-testid="dummy-active-lookup-card">
                       <LookupCardStack
-                        cards={activeLookup.cards.map((card) => ({
-                          ...card,
-                          onClose: () => closeStackCard(card.id),
-                          onExampleWordClick: openNestedWord,
-                          onRelatedPhraseClick: openNestedPhrase,
-                          originalSentence: sentence.text,
-                          translatedSentence: sentenceTranslation,
-                          currentTimeSec
-                        }))}
+                        cards={activeLookup.cards.map((card) => {
+                          const frozenStartSec = Math.max(
+                            0,
+                            Math.floor(sentence.cues[0]?.start ?? 0)
+                          );
+                          return {
+                            ...card,
+                            onClose: () => closeStackCard(card.id),
+                            onExampleWordClick: openNestedWord,
+                            onRelatedPhraseClick: openNestedPhrase,
+                            originalSentence: sentence.text,
+                            translatedSentence: sentenceTranslation,
+                            currentTimeSec: frozenStartSec,
+                            source: {
+                              type: "video" as const,
+                              timestampSec: frozenStartSec,
+                              sentence: sentence.text
+                            }
+                          };
+                        })}
                         onCloseCard={closeStackCard}
                       />
                     </div>

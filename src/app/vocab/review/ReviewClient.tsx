@@ -69,6 +69,7 @@ type ReviewResponse = {
   dueWords: ReviewWord[];
   mode?: string;
   counts?: ReviewCounts;
+  language?: string;
 };
 
 type StarterItem = {
@@ -146,10 +147,14 @@ export default function ReviewClient() {
   const [starterItems, setStarterItems] = useState<StarterItem[]>([]);
   const [starterIdx, setStarterIdx] = useState(0);
   const [starterMsg, setStarterMsg] = useState<string | null>(null);
+  const [starterErr, setStarterErr] = useState<string | null>(null);
+  const [activeLanguage, setActiveLanguage] = useState<string>("es");
   const startConsumedRef = useRef(false);
   const submittingRef = useRef(false);
+  const sessionReqIdRef = useRef(0);
 
-  const startSession = useCallback(async (chosen: QueueMode) => {
+  const startSession = useCallback(async (chosen: QueueMode, langOverride?: string) => {
+    const reqId = ++sessionReqIdRef.current;
     setLoading(true);
     setError(null);
     setQueueMode(chosen);
@@ -157,32 +162,43 @@ export default function ReviewClient() {
     setShowBack(false);
     setRecallActive(chosen !== "recent");
     setReviewedLemmas([]);
+    setWords([]);
     setView("session");
 
     try {
-      const response = await fetch(`/api/vocab/review?mode=${chosen}`, { cache: "no-store" });
+      const langQuery = langOverride ? `&lang=${encodeURIComponent(langOverride)}` : "";
+      const response = await fetch(`/api/vocab/review?mode=${chosen}${langQuery}`, {
+        cache: "no-store"
+      });
       if (!response.ok) throw new Error("load failed");
       const data = (await response.json()) as ReviewResponse;
+      if (reqId !== sessionReqIdRef.current) return;
+      if (data.language) setActiveLanguage(data.language);
       setWords(data.dueWords ?? []);
       setTotalDue(data.totalDue ?? 0);
       if (data.counts) setCounts(data.counts);
     } catch {
-      setError("复习队列加载失败，请稍后再试。");
+      if (reqId === sessionReqIdRef.current) {
+        setError("复习队列加载失败，请稍后再试。");
+      }
     } finally {
-      setLoading(false);
+      if (reqId === sessionReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   const loadCountsAndStarter = useCallback(async () => {
+    let handedOffToSession = false;
     setLoading(true);
     setError(null);
     try {
-      const [revRes, starterRes] = await Promise.all([
-        fetch("/api/vocab/review?mode=all", { cache: "no-store" }),
-        fetch("/api/vocab/starter?lang=es", { cache: "no-store" })
-      ]);
+      const revRes = await fetch("/api/vocab/review?mode=all", { cache: "no-store" });
       if (!revRes.ok) throw new Error("load failed");
       const revData = (await revRes.json()) as ReviewResponse;
+      const effectiveLang = (revData.language || "es").trim().toLowerCase();
+      setActiveLanguage(effectiveLang);
+
       const resolvedCounts: ReviewCounts = revData.counts ?? {
         recent: 0,
         due: revData.dueWords?.length ?? 0,
@@ -192,21 +208,40 @@ export default function ReviewClient() {
       setCounts(resolvedCounts);
       setTotalDue(revData.totalDue ?? 0);
 
-      if (starterRes.ok) {
-        const stData = (await starterRes.json()) as { items?: StarterItem[] };
-        setStarterItems(stData.items ?? []);
+      // 仅按当前有效语种拉取对应起步词表，避免德语等语种误拉西语词表（W1）
+      try {
+        const starterRes = await fetch(
+          `/api/vocab/starter?lang=${encodeURIComponent(effectiveLang)}`,
+          { cache: "no-store" }
+        );
+        if (starterRes.ok) {
+          const stData = (await starterRes.json()) as { items?: StarterItem[] };
+          const filtered = (stData.items ?? []).filter(
+            (item) => !item.language || item.language === effectiveLang
+          );
+          setStarterItems(filtered);
+        } else {
+          setStarterItems([]);
+        }
+      } catch {
+        setStarterItems([]);
       }
 
-      // 一次性消费 ?start=quick5（P3-W2）：仅白名单值生效，消费后从 URL 移除且保留其余参数
+      // 一次性消费 ?start=quick5（P3-W2 & W3）：交由 startSession 接管 loading，避免闪现「完成」
       if (typeof window !== "undefined" && !startConsumedRef.current) {
         const url = new URL(window.location.href);
         const startParam = url.searchParams.get("start");
         if (startParam === "quick5") {
           startConsumedRef.current = true;
           url.searchParams.delete("start");
-          window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+          window.history.replaceState(
+            window.history.state,
+            "",
+            url.pathname + url.search + url.hash
+          );
           if (resolvedCounts.quick5 > 0) {
-            void startSession("quick5");
+            handedOffToSession = true;
+            void startSession("quick5", effectiveLang);
             return;
           }
         }
@@ -214,7 +249,9 @@ export default function ReviewClient() {
     } catch {
       setError("复习信息加载失败，请稍后再试。");
     } finally {
-      setLoading(false);
+      if (!handedOffToSession) {
+        setLoading(false);
+      }
     }
   }, [startSession]);
 
@@ -331,47 +368,74 @@ export default function ReviewClient() {
   }
 
   async function handleStarterSave(item: StarterItem, status: "NEW" | "KNOWN") {
+    if (submitting) return;
     setSubmitting(true);
     setStarterMsg(null);
+    setStarterErr(null);
+    const targetLang = item.language || activeLanguage || "es";
     try {
-      if (item.kind === "phrase") {
-        await fetch("/api/vocab/phrase/add", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            lemma: item.lemma,
-            kind: "phrase",
-            translationZh: item.translationZh,
-            explanationZh: item.noteZh,
-            data: {
-              meanings: [item.translationZh],
-              examples: [{ es: item.exampleEs, zh: item.exampleZh }],
-              source: { sentence: item.exampleEs, type: "starter" }
-            }
-          })
-        });
-      } else {
-        await fetch("/api/vocab/add", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            word: item.lemma,
-            lemma: item.lemma,
-            translation: item.translationZh,
-            form: item.lemma,
-            status,
-            partOfSpeech: item.posLabel,
-            sourceType: "course",
-            sourceUrl: "/vocab/review",
-            originalSentence: item.exampleEs,
-            translatedSentence: item.exampleZh,
-            dictData: {
-              meanings: [item.translationZh],
-              examples: [{ es: item.exampleEs, zh: item.exampleZh }]
-            }
-          })
-        });
+      const response =
+        item.kind === "phrase"
+          ? await fetch("/api/vocab/phrase/add", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                lemma: item.lemma,
+                kind: "phrase",
+                language: targetLang,
+                translationZh: item.translationZh,
+                explanationZh: item.noteZh,
+                data: {
+                  meanings: [item.translationZh],
+                  examples: [{ es: item.exampleEs, zh: item.exampleZh }],
+                  source: { sentence: item.exampleEs, type: "starter" }
+                }
+              })
+            })
+          : await fetch("/api/vocab/add", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                word: item.lemma,
+                lemma: item.lemma,
+                language: targetLang,
+                translation: item.translationZh,
+                form: item.lemma,
+                status,
+                partOfSpeech: item.posLabel,
+                sourceType: "course",
+                sourceUrl: "/vocab/review",
+                originalSentence: item.exampleEs,
+                translatedSentence: item.exampleZh,
+                dictData: {
+                  meanings: [item.translationZh],
+                  examples: [{ es: item.exampleEs, zh: item.exampleZh }]
+                }
+              })
+            });
+
+      if (!response.ok) {
+        let serverError = "";
+        try {
+          const payload = (await response.json()) as { error?: string; message?: string };
+          serverError = payload.message || payload.error || "";
+        } catch {
+          // ignore non-json error body
+        }
+        if (response.status === 403) {
+          setStarterErr(
+            serverError
+              ? `未能加入词库：${serverError}`
+              : "当前账号受限或已达词库上限，暂时无法保存，请检查权限后再试。"
+          );
+        } else if (response.status === 401) {
+          setStarterErr("登录状态已过期，请重新登录后再试。");
+        } else {
+          setStarterErr(serverError || `保存失败（HTTP ${response.status}），请重试。`);
+        }
+        return;
       }
+
       setStarterMsg(status === "KNOWN" ? "已标为早就认识" : "已加入待复习队列");
       setStarterItems((prev) =>
         prev.map((x) => (x.id === item.id ? { ...x, inVocab: true, status } : x))
@@ -381,7 +445,7 @@ export default function ReviewClient() {
         setStarterIdx((i) => i + 1);
       }, 350);
     } catch {
-      setStarterMsg("保存失败，请重试");
+      setStarterErr("网络异常，保存失败，请重试。");
     } finally {
       setSubmitting(false);
     }
@@ -561,13 +625,22 @@ export default function ReviewClient() {
               <p className="text-xs text-gray-500 pt-1">{item.noteZh}</p>
             </div>
 
-            {starterMsg ? <p className="text-xs font-semibold text-brand-700">{starterMsg}</p> : null}
+            {starterMsg ? <p className="text-xs font-semibold text-brand-700 dark:text-brand-300">{starterMsg}</p> : null}
+            {starterErr ? (
+              <p className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300" role="alert">
+                {starterErr}
+              </p>
+            ) : null}
 
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                onClick={() => setStarterIdx((i) => i + 1)}
-                className="inline-flex min-h-[44px] items-center justify-center rounded-full bg-brand-500 px-5 text-sm font-semibold text-white"
+                onClick={() => {
+                  setStarterMsg(null);
+                  setStarterErr(null);
+                  setStarterIdx((i) => i + 1);
+                }}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-full bg-brand-700 px-5 text-sm font-semibold text-white hover:bg-brand-800 dark:bg-brand-400 dark:text-zinc-950"
               >
                 混个眼熟了 · 下一个 →
               </button>
@@ -614,6 +687,36 @@ export default function ReviewClient() {
   }
 
   if (!currentWord) {
+    // 区分「本轮暂无可练内容」(words.length === 0) 与「答完最后一张」(W3)
+    if (words.length === 0) {
+      return (
+        <div className="rounded-2xl border border-gray-100 bg-surface p-8 text-center shadow-card dark:border-zinc-800 dark:bg-zinc-900">
+          <p className="text-lg font-semibold text-gray-900 dark:text-zinc-50">本轮暂无可练内容</p>
+          <p className="mt-2 text-sm text-gray-500 dark:text-zinc-400">
+            当前队列里暂时没有待巩固的词卡，去读一篇短文或看条视频积累新词吧。
+          </p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <Link
+              className="inline-flex min-h-[44px] items-center justify-center rounded-full bg-brand-700 px-5 text-sm font-semibold text-white dark:bg-brand-400 dark:text-zinc-950"
+              href="/lectura"
+            >
+              去读短文 →
+            </Link>
+            <button
+              type="button"
+              onClick={() => {
+                setView("hub");
+                void loadCountsAndStarter();
+              }}
+              className="inline-flex min-h-[44px] items-center justify-center rounded-full border border-gray-200 px-5 text-sm font-semibold text-gray-700 dark:border-zinc-700 dark:text-zinc-200"
+            >
+              返回复习入口
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     const practiceTargets = reviewedLemmas.slice(0, 5);
     const talkHref =
       practiceTargets.length > 0

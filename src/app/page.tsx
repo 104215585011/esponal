@@ -1,4 +1,4 @@
-// Timestamp: 2026-12-21 14:57
+// Timestamp: 2026-12-22 09:20
 import Link from "next/link";
 import { getServerSession } from "next-auth";
 import { ContinueLearning } from "@/app/components/web/ContinueLearning";
@@ -57,7 +57,7 @@ function LearningStepCard({ step, title, description, href, progress }: Learning
       data-testid="learning-step-card"
       href={href}
     >
-      <div className="grid h-[38px] w-[38px] place-items-center rounded-[12px] bg-brand-50 font-display text-base font-bold text-brand-700 transition-transform group-hover:scale-105 md:h-10 md:w-10 dark:bg-brand-950/50 dark:text-brand-400">
+      <div className="grid h-[38px] w-[38px] place-items-center rounded-[12px] bg-brand-50 font-display text-base font-bold text-brand-700 transition-transform group-hover:scale-105 md:h-10 md:w-10 dark:bg-brand-900/40 dark:text-brand-300">
         {String(step).padStart(2, "0")}
       </div>
       <h3 className="mt-4 font-display text-[16.5px] font-semibold text-zinc-950 md:mt-5 md:text-base dark:text-zinc-100">
@@ -68,7 +68,7 @@ function LearningStepCard({ step, title, description, href, progress }: Learning
       </p>
       <div className="mt-[10px] min-h-[24px]">
         {progress ? (
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-[9px] py-1 text-[11px] font-semibold text-brand-600 dark:bg-brand-950/50 dark:text-brand-400">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-[9px] py-1 text-[11px] font-semibold text-brand-600 dark:bg-brand-900/40 dark:text-brand-300">
             {progress}
           </span>
         ) : null}
@@ -87,7 +87,7 @@ function DesktopLearningStepCard({ step, title, description, href, progress }: L
       className="group flex min-h-[220px] min-w-0 flex-1 flex-col rounded-card border border-zinc-200/50 bg-white/70 p-6 shadow-card transition-transform dark:border-zinc-800/60 dark:bg-zinc-900/70"
       data-testid="learning-step-card"
     >
-      <div className="grid h-10 w-10 place-items-center rounded-xl bg-brand-50 font-display text-base font-bold text-brand-600 transition-transform group-hover:scale-105 dark:bg-brand-950/50 dark:text-brand-400">
+      <div className="grid h-10 w-10 place-items-center rounded-xl bg-brand-50 font-display text-base font-bold text-brand-700 transition-transform group-hover:scale-105 dark:bg-brand-900/40 dark:text-brand-300">
         {String(step).padStart(2, "0")}
       </div>
       <h3 className="mt-5 font-display text-base font-semibold text-zinc-900 dark:text-zinc-100">
@@ -98,7 +98,7 @@ function DesktopLearningStepCard({ step, title, description, href, progress }: L
       </p>
       <div className="mt-3 min-h-[22px]">
         {progress ? (
-          <div className="flex w-fit items-center gap-1.5 rounded bg-brand-50 px-2 py-0.5 text-[10px] font-semibold text-brand-600 dark:bg-brand-950/50 dark:text-brand-400">
+          <div className="flex w-fit items-center gap-1.5 rounded bg-brand-50 px-2 py-0.5 text-[10px] font-semibold text-brand-700 dark:bg-brand-900/40 dark:text-brand-300">
             <span>{progress}</span>
           </div>
         ) : null}
@@ -140,10 +140,12 @@ export default async function HomePage() {
     await Promise.all([
       userId ? getVocabStats(userId, new Date(), activeLanguage) : Promise.resolve(null),
       userId
-        ? prisma.lecturaRead.count({ where: { userId, completed: true } })
+        ? prisma.lecturaRead.count({
+            where: { userId, completed: true, language: activeLanguage }
+          })
         : Promise.resolve(null),
-      userId ? getLastVideoEncounter(userId).catch(() => null) : Promise.resolve(null),
-      userId ? getLastCourseEncounter(userId).catch(() => null) : Promise.resolve(null),
+      userId ? getLastVideoEncounter(userId, activeLanguage).catch(() => null) : Promise.resolve(null),
+      userId ? getLastCourseEncounter(userId, activeLanguage).catch(() => null) : Promise.resolve(null),
       userId ? getVideoViewsByUser(userId, 8, activeLanguage).catch(() => []) : Promise.resolve([]),
       userId
         ? getLecturaFeedForUser({ language: activeLanguage, userId, onlyCurated: true }).catch(
@@ -209,11 +211,23 @@ export default async function HomePage() {
   const savedWordCount = userId ? stats?.totalSaved ?? 0 : null;
   const displayReadCount = userId ? readCount ?? 0 : null;
 
+  const activeLangNames: Record<string, string> = {
+    es: "西班牙语",
+    de: "德语",
+    en: "英语",
+    fr: "法语",
+    ja: "日语"
+  };
+  const activeLangLabel = activeLangNames[activeLanguage] ?? "西班牙语";
+  const isSpanish = activeLanguage === "es";
+
   const allLearningSteps: LearningStep[] = [
     {
       step: 1,
       title: "字母发音",
-      description: "27 个字母和最常见的发音变化，从嘴型和节奏开始。",
+      description: isSpanish
+        ? "27 个字母和最常见的发音变化，从嘴型和节奏开始。"
+        : "掌握基础语音与节奏，先让耳朵熟悉原声。",
       href: "/phonics"
     },
     {
@@ -234,7 +248,7 @@ export default async function HomePage() {
       step: 4,
       title: "视频",
       description: "在真实 YouTube 内容里点词、听字幕、练语感。",
-      href: "/watch"
+      href: isSpanish ? "/watch" : `/watch?lang=${encodeURIComponent(activeLanguage)}`
     },
     {
       step: 5,
@@ -247,13 +261,29 @@ export default async function HomePage() {
   const mobileLearningSteps = allLearningSteps.slice(0, 3);
 
   return (
-    <main className="min-h-screen bg-white md:bg-app">
+    <main className="min-h-screen bg-white text-zinc-900 dark:bg-zinc-950 dark:text-zinc-50 md:bg-app">
       <SiteHeader />
-      <div className="mx-auto w-full max-w-app-shell px-0 pb-[calc(3.5rem+env(safe-area-inset-bottom)+28px)] pt-0 md:px-6 md:py-16 lg:px-8">
+      <div className="mx-auto w-full max-w-app-shell px-0 pb-[calc(3.5rem+env(safe-area-inset-bottom)+28px)] pt-0 md:px-6 md:py-10 lg:px-8">
         <HomeHero isLoggedIn={!!userId} />
 
         {userId ? (
-          <div className="mx-[22px] mt-6 md:mx-0">
+          <div className="mx-[22px] mt-5 md:mx-0 md:mt-0">
+            <div className="mb-4 flex items-baseline justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-widest text-brand-700 dark:text-brand-300">
+                  正在学习 · {activeLangLabel}
+                </p>
+                <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50 md:text-3xl">
+                  接着上次学的地方继续
+                </h1>
+              </div>
+              <Link
+                className="text-xs font-semibold text-brand-700 hover:underline dark:text-brand-300"
+                href="/settings"
+              >
+                切换语种
+              </Link>
+            </div>
             <ContinueLearning
               courseEncounter={lastCourse}
               primaryAction={primaryAction}
@@ -289,10 +319,10 @@ export default async function HomePage() {
 
         <section className="mt-[38px] md:mt-16">
           <div className="px-[22px] md:px-0">
-            <h2 className="font-display text-[18px] font-bold tracking-[-0.01em] text-zinc-950 md:text-base md:font-semibold md:text-gray-800">
+            <h2 className="font-display text-[18px] font-bold tracking-[-0.01em] text-zinc-950 dark:text-zinc-50 md:text-base md:font-semibold md:text-gray-800 dark:md:text-zinc-100">
               学习路径
             </h2>
-            <p className="mt-[5px] text-[13px] font-light text-zinc-500 md:mt-2 md:text-sm md:text-gray-500">
+            <p className="mt-[5px] text-[13px] font-light text-zinc-500 dark:text-zinc-400 md:mt-2 md:text-sm md:text-gray-500 dark:md:text-zinc-400">
               按这个顺序走，会更轻松一点。
             </p>
           </div>
@@ -316,8 +346,8 @@ export default async function HomePage() {
           </div>
         </section>
 
-        <section className="mt-16 hidden border-t border-gray-100 pt-10 md:block" id="tools">
-          <h2 className="mb-6 text-base font-semibold text-gray-800">工具</h2>
+        <section className="mt-16 hidden border-t border-gray-100 pt-10 dark:border-zinc-800 md:block" id="tools">
+          <h2 className="mb-6 text-base font-semibold text-gray-800 dark:text-zinc-100">工具</h2>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             {toolItems.map((tool) => (
               <ToolCard key={tool.href} {...tool} />
@@ -327,7 +357,7 @@ export default async function HomePage() {
 
         <div id="video-sections" className="hidden" />
 
-        <footer className="mx-[22px] mt-[44px] text-[11px] tracking-[0.06em] text-zinc-300 md:mx-0 md:mt-16 md:border-t md:border-gray-100 md:pt-6 md:text-center md:text-xs md:tracking-normal md:text-gray-400">
+        <footer className="mx-[22px] mt-[44px] text-[11px] tracking-[0.06em] text-zinc-400 dark:text-zinc-500 md:mx-0 md:mt-16 md:border-t md:border-gray-100 dark:md:border-zinc-800 md:pt-6 md:text-center md:text-xs md:tracking-normal md:text-gray-400">
           LinguaMind 为中文母语者设计的西语学习平台
         </footer>
       </div>

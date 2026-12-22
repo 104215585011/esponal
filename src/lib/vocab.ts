@@ -440,6 +440,7 @@ export async function getSeparatedReviewQueues(params: {
   const cutoff = new Date(now.getTime() - RECENT_WINDOW_MS);
 
   try {
+    const fetchWindow = Math.max(batchSize, 10);
     const [
       dueWordRows,
       recentWordRows,
@@ -465,7 +466,7 @@ export async function getSeparatedReviewQueues(params: {
           _count: { select: { encounters: true } }
         },
         orderBy: [{ srsDue: "asc" }, { createdAt: "asc" }],
-        take: batchSize
+        take: fetchWindow
       }),
       prisma.word.findMany({
         where: {
@@ -482,7 +483,7 @@ export async function getSeparatedReviewQueues(params: {
           _count: { select: { encounters: true } }
         },
         orderBy: { updatedAt: "desc" },
-        take: batchSize
+        take: fetchWindow
       }),
       prisma.word.findMany({
         where: {
@@ -508,7 +509,7 @@ export async function getSeparatedReviewQueues(params: {
             srsDue: { lte: now }
           },
           orderBy: [{ srsDue: "asc" }, { createdAt: "asc" }],
-          take: batchSize
+          take: fetchWindow
         })
         .catch(() => []),
       prisma.savedPhrase

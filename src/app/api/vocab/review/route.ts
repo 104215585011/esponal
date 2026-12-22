@@ -56,6 +56,7 @@ export async function GET(request: Request) {
     dueWords,
     totalDue: queueResult.totalDue,
     mode: queueResult.mode,
-    counts: queueResult.counts
+    counts: queueResult.counts,
+    language
   });
 }

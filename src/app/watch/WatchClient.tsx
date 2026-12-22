@@ -146,8 +146,12 @@ export function WatchClient({ videoId, videoInfo, relatedVideos, startSeconds = 
       }
 
       try {
+        const pageLang =
+          typeof window !== "undefined"
+            ? (new URLSearchParams(window.location.search).get("lang") || "es").trim().toLowerCase()
+            : "es";
         const response = await fetch(
-          `/api/subtitle?v=${encodeURIComponent(videoId)}&lang=es`,
+          `/api/subtitle?v=${encodeURIComponent(videoId)}&lang=${encodeURIComponent(pageLang)}`,
           { cache: "no-store" }
         );
 
@@ -212,6 +216,10 @@ export function WatchClient({ videoId, videoInfo, relatedVideos, startSeconds = 
 
     async function recordWatchHistory() {
       try {
+        const pageLang =
+          typeof window !== "undefined"
+            ? (new URLSearchParams(window.location.search).get("lang") || "").trim().toLowerCase()
+            : "";
         const response = await fetch("/api/watch/history", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -220,7 +228,8 @@ export function WatchClient({ videoId, videoInfo, relatedVideos, startSeconds = 
             videoId,
             title: videoInfo.title,
             channelTitle: videoInfo.channelTitle,
-            thumbnail: `https://img.youtube.com/vi/${encodeURIComponent(videoId)}/hqdefault.jpg`
+            thumbnail: `https://img.youtube.com/vi/${encodeURIComponent(videoId)}/hqdefault.jpg`,
+            ...(pageLang ? { language: pageLang } : {})
           })
         });
 
@@ -407,6 +416,49 @@ export function WatchClient({ videoId, videoInfo, relatedVideos, startSeconds = 
       playerRef.current = null;
     };
   }, [videoId, isMobile, sendYouTubeCommand]);
+
+  // Web 观看进度上报 /api/watch/progress（B1：让纯网页用户也能跨会话回到精确秒数）
+  const lastProgressPushAtRef = useRef(0);
+  const currentTimeRef = useRef(currentTimeSec);
+  const durationRef = useRef(durationSec);
+  currentTimeRef.current = currentTimeSec;
+  durationRef.current = durationSec;
+
+  const pushWebWatchProgress = useCallback(
+    (force = false) => {
+      if (!videoId) return;
+      const pos = Math.floor(currentTimeRef.current);
+      const dur = Math.floor(durationRef.current);
+      if (!Number.isFinite(pos) || pos < 2) return;
+      const now = Date.now();
+      if (!force && now - lastProgressPushAtRef.current < 15_000) return;
+      lastProgressPushAtRef.current = now;
+      void fetch("/api/watch/progress", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        keepalive: force,
+        body: JSON.stringify({
+          videoId,
+          position: pos,
+          duration: dur > 0 ? dur : 0
+        })
+      }).catch(() => undefined);
+    },
+    [videoId]
+  );
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    pushWebWatchProgress(false);
+    const id = window.setInterval(() => pushWebWatchProgress(false), 15_000);
+    return () => window.clearInterval(id);
+  }, [isPlaying, pushWebWatchProgress]);
+
+  useEffect(() => {
+    return () => {
+      pushWebWatchProgress(true);
+    };
+  }, [pushWebWatchProgress]);
 
   // Handle word clicked lookup triggering pause (P3-W1: only resume on close if lookup paused playback)
   const pausedByLookupRef = useRef(false);
